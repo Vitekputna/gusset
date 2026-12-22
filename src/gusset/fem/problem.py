@@ -25,7 +25,7 @@ import numpy as np
 
 from ..core.fields import Field
 from ..core.materials import Material
-from ..core.select import Selection
+from ..core.select import Selection, fmt_pt
 from ..core.sets import GEOMETRY_KINDS, EntitySet
 from . import surface
 
@@ -222,25 +222,54 @@ class FEData:
     springs: list[tuple[int, int, int, tuple]] = field(default_factory=list)  # (first eid, nid a, nid b, k)
 
 
-def _on_one_line(on, ref) -> bool:
-    """Edges of a shell model that all lie on one straight line through the reference point."""
+def _flipped_shell_nodes(fe) -> list[int]:
+    """Nodes where two shell elements meet in (nearly) one plane but face opposite ways."""
+    pos = {int(n): i for i, n in enumerate(fe.node_ids)}
+    by_node: dict[int, list] = {}
+    for tname, _eids, conn, _sid in fe.blocks:
+        if tname not in ("tri3", "tri6", "quad4", "quad8", "quad9"):
+            continue
+        conn = np.asarray(conn, np.int64)
+        idx = np.vectorize(pos.get)(conn[:, :3])
+        p0, p1, p2 = (fe.xyz[idx[:, k]] for k in range(3))
+        n = np.cross(p1 - p0, p2 - p0)
+        n /= np.maximum(np.linalg.norm(n, axis=1), 1e-300)[:, None]
+        corners = conn[:, :4] if tname in ("quad4", "quad8", "quad9") else conn[:, :3]
+        for row, nv in zip(corners, n, strict=True):
+            for nd in row:
+                by_node.setdefault(int(nd), []).append(nv)
+    out = []
+    for nd, ns in by_node.items():
+        if len(ns) < 2:
+            continue
+        a_ = np.asarray(ns)
+        if float((a_ @ a_.T).min()) < -0.95:
+            out.append(nd)
+    return sorted(out)
+
+
+def _line_offset(on, ref):
+    """For edges of a shell model that all lie on one straight line: (unit direction of the line, the
+    reference point's offset from it, perpendicular to it); else None."""
     if not isinstance(on, Selection) or on.kind != "edge" or not len(on):
-        return False
+        return None
     g = on.geometry
     et = g.edge_table
     if any(et.type[int(e) - 1] != "line" for e in on.ids):
-        return False
+        return None
     from ..core.features import _edge_points
 
     pts = np.vstack([_edge_points(g, int(e), 2) for e in on.ids])
     d = pts[-1] - pts[0]
     if np.linalg.norm(d) == 0:
-        return False
+        return None
     d = d / np.linalg.norm(d)
     tol = 1e-6 * max(g.size, 1.0)
-    allp = np.vstack([pts, np.asarray(ref.xyz, float)[None, :]])
-    v = allp - pts[0]
-    return bool(np.all(np.linalg.norm(v - np.outer(v @ d, d), axis=1) <= tol))
+    v = pts - pts[0]
+    if not np.all(np.linalg.norm(v - np.outer(v @ d, d), axis=1) <= tol):
+        return None
+    w = np.asarray(ref.xyz, float) - pts[0]
+    return d, w - (w @ d) * d
 
 
 class Problem:
@@ -706,7 +735,8 @@ class Problem:
             if len(on.parts) == 1:
                 on = on.parts[0]
             dofs = c.dofs
-            if c.kind == "distributing" and set(dofs) & set("456") and _on_one_line(on, refs[c.ref.name]):
+            lo = _line_offset(on, refs[c.ref.name]) if c.kind == "distributing" and set(dofs) & set("456") else None
+            if lo is not None:
                 # a plate's end face becomes one straight edge: an averaging coupling cannot carry moments about
                 # it (its nodes lie on a line); forces at a point on that line need none
                 moments = any(ld.kind == "moment" and ld.target is c.ref for st in self.steps.values()
@@ -720,7 +750,11 @@ class Problem:
                                        "there, or couple more of the plate")
                 dofs = "".join(x for x in dofs if x in "123")
                 notes.append(f"coupling {c.name!r}: on one straight shell edge - translations only (an averaging "
-                             "coupling on a line carries no moment about it; the reference lies on the line)")
+                             "coupling on a line carries no moment about it)")
+                off = float(np.linalg.norm(lo[1]))
+                if off > 1e-6 * max(on.geometry.size, 1.0):  # (a rounded end: the face's middle is off the edge)
+                    notes.append(f"coupling {c.name!r}: its reference is {off:.4g} off that edge line - a force there "
+                                 "acts on the line (the moment of that offset about the line is not carried)")
             out.couplings[c.name] = Coupling(c.name, c.kind, refs[c.ref.name], on, dofs, weighting)
         for pm in self.masses.values():
             out.masses[pm.name] = PointMass(pm.name, refs[pm.at.name], pm.mass, pm.inertia)
@@ -945,6 +979,15 @@ class Problem:
             elif c.kind == "distributing" and len(n[3]) < 3:
                 iss.warnings.append(f"RBE3 {c.name!r} has {len(n[3])} nodes; moments need >= 3 non-collinear")
         iss.errors += self._connectivity_errors(fe)
+        flipped = _flipped_shell_nodes(fe)
+        if flipped:
+            at = fe.xyz[int(np.flatnonzero(np.asarray(fe.node_ids) == flipped[0])[0])]
+            msg = (f"{len(flipped)} node(s) where shell elements facing opposite ways meet in one plane (a mid face "
+                   f"turned over, e.g. near {fmt_pt(at, m.geometry.size if m.geometry is not None else 1.0)})")
+            if backend == "calculix":  # (CalculiX builds one normal per node: it stops, gen3dnor)
+                iss.errors.append(msg + " - CalculiX cannot make its shell normals there")
+            else:
+                iss.warnings.append(msg + " - offsets and surface stresses flip across it")
         self._check_supported(fe, iss)
         for st in fe.steps:
             if st["kind"] == "static":
@@ -1751,7 +1794,16 @@ def write_shell_deck(mid, path, material, size=None, *, backend: str | None = No
         if size is None:
             raise ProblemError("write_shell_deck: the mid model has no mesh - pass size=")
         mm.mesh_geometry(size=size, order=order, dim=2, **mesh_kw)
-    mat = mm.materials[material] if isinstance(material, str) else material
+    if isinstance(material, str):
+        try:
+            mat = mm.materials[material]
+        except KeyError:
+            have = ", ".join(sorted(str(getattr(x, "name", x)) for x in mm.materials))
+            raise ProblemError(f"write_shell_deck: no material {material!r} in the midsurface's model (it copies the "
+                               "materials the part had when midsurface() ran" + (f": {have}" if have else "")
+                               + ") - add it with mid.model.materials.add(...) or pass the Material") from None
+    else:
+        mat = material
     p = Problem(mm)
     for (t, o), faces in sorted(mid.section_groups().items()):
         p.shell_section(f"t{t:.6g}" + (f"_o{o:+.4g}" if o else ""), mat, thickness=t, region=faces, offset=o)

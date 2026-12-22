@@ -812,6 +812,21 @@ def _point_face_distance(geo: Geometry, fid: int, point) -> float:
     return float(d.Value()) if d.IsDone() else np.inf
 
 
+def _closest_on_faces(geo: Geometry, fids, point):
+    """(distance, closest point) from ``point`` to the faces ``fids``."""
+    from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeVertex
+    from OCP.BRepExtrema import BRepExtrema_DistShapeShape
+
+    v = BRepBuilderAPI_MakeVertex(gp_Pnt(*map(float, point))).Vertex()
+    best = (np.inf, None)
+    for f in fids:
+        d = BRepExtrema_DistShapeShape(v, geo.shape_of("face", int(f)))
+        if d.IsDone() and d.NbSolution() and d.Value() < best[0]:
+            q = d.PointOnShape2(1)
+            best = (float(d.Value()), np.array([q.X(), q.Y(), q.Z()]))
+    return best
+
+
 def _footprints_overlap(old: Geometry, i: int, new: Geometry, j: int, tol: float, T=None) -> bool:
     """Same-support faces share area if either one's interior point lies on the other."""
     p_old = _xf_points(old.face_table.point[i - 1][None], T)[0]
@@ -985,7 +1000,15 @@ def defeature(geo: Geometry, faces: Selection, method: str = "auto", keep_neighb
     A hole filled here never lengthens another hole that ends in it: closing a bore by extending its
     neighbours would run a riser that ended in a gallery on through the far wall. Such holes then end
     at the filled bore's surface (``keep_neighbours=False``: as OCC has it, for callers that check)."""
-    res = _defeature_plain(geo, faces, method)
+    try:
+        res = _defeature_plain(geo, faces, method)
+    except OccTimeout:
+        raise
+    except OperationError:
+        reb = _fill_by_rebuild(geo, [int(f) for f in faces.ids], method)  # (two drill points that meet)
+        if reb is None:
+            raise
+        return reb
     if keep_neighbours:
         kept = _fill_keeping_neighbours(geo, [int(f) for f in faces.ids], res, method)
         if kept is not None:
@@ -2524,6 +2547,11 @@ def resize_holes(geo: Geometry, holes, diameter: float, keep_seats: bool = True)
         raise OccTimeout(f"resize_holes: filling the {len(holes)} old bores took OCC too long ({why}) - resize "
                          "the holes in smaller groups (by region), or fill_holes and cut new ones; nothing was "
                          "changed") from exc
+    except OperationError:
+        reb = _resize_by_rebuild(geo, holes, r, keep_seats)  # (a bore under a counterdrill's conical floor)
+        if reb is None:
+            raise
+        return reb
     mid = step1.geometry
     _check_crossing_bores(geo, holes, step1)
     specs = [(h, _bore_spec(h, r, notes)) for h in holes]
@@ -2993,3 +3021,267 @@ def _coaxial(g: Geometry, f: int, o, d) -> bool:
 def _same_area(a: Geometry, i: int, b: Geometry, j: int) -> bool:
     x, y = a.face_table.area[i - 1], b.face_table.area[j - 1]
     return abs(x - y) <= 1e-9 * max(abs(x), abs(y), 1.0)
+
+
+# ======================================================================================
+# Holes cut again from their own profile: when OCC cannot fill a hole alone (two drill points that
+# meet - a drilled elbow; a bore under a counterdrill's conical floor), fill the holes together and
+# cut back those that stay, as drilled
+# ======================================================================================
+
+def _hole_tool(h, r_new: float | None = None, seats: bool = True, ext: float | None = None):
+    """The hole's void as a solid of revolution, rebuilt from its recognised profile (bore, drill point,
+    counterbores, conical floors, countersinks, entry chamfers, undercuts); ``r_new``: the main bore
+    re-made at that radius (a cone that meets the bore runs on until it meets the new one), ``seats=False``:
+    without its counterbores and countersinks. Open ends stick out by ``ext``. None when the hole has a
+    surface this cannot rebuild (a round, a ball end, a freeform break)."""
+    from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeFace, BRepBuilderAPI_MakePolygon
+    from OCP.BRepPrimAPI import BRepPrimAPI_MakeRevol
+    from OCP.gp import gp_Ax1
+
+    p = h.params
+    d = np.asarray(p["axis_dir"], float)
+    d = d / np.linalg.norm(d)
+    o = np.asarray(p["axis_origin"], float)  # t = 0 at t_range[0]
+    tmin = float(p["t_range"][0])
+    R0 = float(p["radius"])
+    rn = R0 if r_new is None else float(r_new)
+    tolr = 1e-6 * max(R0, 1.0)
+    lines = []  # (ta, tb, ra, rb): r linear in t over [ta, tb]
+    for s_ in p["segments"]:
+        k = s_["kind"]
+        if k in ("disk", "annulus"):
+            continue
+        if k == "cylinder":
+            r = float(s_["radius"])
+            bore = abs(r - R0) <= tolr
+            if not seats and not bore and r > R0:
+                continue
+            r = rn if bore else r
+            lines.append((s_["t0"] - tmin, s_["t1"] - tmin, r, r))
+        elif k in ("cone", "undercut"):
+            rims = s_.get("rims") or {}
+            if s_.get("tip"):
+                if len(rims) != 1:
+                    return None
+                (r1, t1_), = rims.items()
+                mid_ = 0.5 * (s_["t0"] + s_["t1"])
+                sgn = 1.0 if mid_ > t1_ else -1.0
+                r1 = rn if abs(r1 - R0) <= tolr else r1
+                h_ = r1 / np.tan(np.radians(s_["half_angle"]))
+                (ta, ra), (tb, rb) = sorted([(t1_ - tmin, r1), (t1_ + sgn * h_ - tmin, 0.0)])
+                lines.append((ta, tb, ra, rb))
+                continue
+            if len(rims) != 2:
+                return None
+            (ra, ta), (rb, tb) = sorted(rims.items())
+            seat = ra >= R0 - tolr and rb > R0 + tolr
+            if not seats and seat:
+                continue
+            if abs(ra - R0) <= tolr and rb > ra:  # it meets the bore: run on to the axis (the envelope cuts it)
+                slope = (tb - ta) / (rb - ra)
+                ta, ra = ta - slope * ra, 0.0
+            lines.append((ta - tmin, tb - tmin, ra, rb))
+        else:
+            return None  # a round, a ball end, a foreign floor: not rebuilt
+    lines = [(ta, tb, ra, rb) if ta <= tb else (tb, ta, rb, ra) for ta, tb, ra, rb in lines]
+    if not lines:
+        return None
+    eps = 1e-9 * max(p["t_range"][1] - tmin, 1.0)
+
+    def r_at(ln, t):
+        ta, tb, ra, rb = ln
+        return ra if tb - ta <= eps else ra + (rb - ra) * (t - ta) / (tb - ta)
+
+    T = sorted({x for ln in lines for x in ln[:2]})
+    for i, a_ in enumerate(lines):  # where two lines cross inside their common range
+        for b_ in lines[i + 1:]:
+            lo, hi = max(a_[0], b_[0]), min(a_[1], b_[1])
+            if hi - lo <= eps:
+                continue
+            fa, fb = r_at(a_, lo) - r_at(b_, lo), r_at(a_, hi) - r_at(b_, hi)
+            if fa * fb < 0:
+                T.append(lo + (hi - lo) * fa / (fa - fb))
+    T = sorted(set(T))
+    pts: list[tuple[float, float]] = []
+    for t0, t1 in zip(T[:-1], T[1:], strict=True):
+        if t1 - t0 <= eps:
+            continue
+        tm = 0.5 * (t0 + t1)
+        act = [ln for ln in lines if ln[0] - eps <= tm <= ln[1] + eps]
+        if not act:
+            return None  # a gap along the axis: not one hole
+        best = max(act, key=lambda ln: r_at(ln, tm))
+        pts += [(t0, r_at(best, t0)), (t1, r_at(best, t1))]
+    if not pts:
+        return None
+    # open ends stick out of the part (an end at a face of the part, not in another hole and not a floor)
+    ext = float(ext if ext is not None else max(2 * R0, 0.05 * (p["t_range"][1] - tmin)))
+    ends = _open_ends(h)
+    if pts[0][1] > tolr and "min" in ends:
+        pts.insert(0, (pts[0][0] - ext, pts[0][1]))
+    if pts[-1][1] > tolr and "max" in ends:
+        pts.append((pts[-1][0] + ext, pts[-1][1]))
+    prof = [(pts[0][0], 0.0)] + pts + [(pts[-1][0], 0.0)]
+    clean = []
+    for q in prof:
+        if not clean or abs(q[0] - clean[-1][0]) > eps or abs(q[1] - clean[-1][1]) > tolr * 1e-3:
+            clean.append(q)
+    u = np.cross(d, [1.0, 0.0, 0.0] if abs(d[0]) < 0.9 else [0.0, 1.0, 0.0])
+    u /= np.linalg.norm(u)
+    poly = BRepBuilderAPI_MakePolygon()
+    for t, r in clean:
+        poly.Add(gp_Pnt(*(o + t * d + r * u)))
+    poly.Close()
+    face = BRepBuilderAPI_MakeFace(poly.Wire(), True)
+    if not face.IsDone():
+        return None
+    rev = BRepPrimAPI_MakeRevol(face.Face(), gp_Ax1(gp_Pnt(*o), gp_Dir(*d)), 2 * np.pi)
+    return rev.Shape() if rev.IsDone() else None
+
+
+def _open_ends(h) -> set[str]:
+    """Ends of a hole that open on a face of the part (not into another hole)."""
+    from .features import _opens_into_bore
+
+    p = h.params
+    g = h.faces.geometry
+    d = np.asarray(p["axis_dir"], float)
+    d = d / np.linalg.norm(d)
+    o = np.asarray(p["axis_origin"], float)
+    span = p["t_range"][1] - p["t_range"][0]
+    out = set()
+    for F in p["entry"].ids:
+        F = int(F)
+        if _opens_into_bore(g, F) or g.face_table.type[F - 1] == "cone":
+            continue
+        t = float(np.dot(np.asarray(g.face_table.centroid[F - 1], float) - o, d))
+        out.add("min" if abs(t) <= abs(span - t) else "max")
+    return out
+
+
+def _cut_tools(geo: Geometry, tools, what: str):
+    """``geo`` minus ``tools`` (one Boolean), valid and with as many solids: (geometry, maps)."""
+    from OCP.BRepAlgoAPI import BRepAlgoAPI_Cut
+    from OCP.BRepCheck import BRepCheck_Analyzer
+
+    op = BRepAlgoAPI_Cut()
+    op.SetArguments(_to_list([geo.shape]))
+    op.SetTools(_to_list(list(tools)))
+    op.Build()
+    if not op.IsDone():
+        raise OperationError(f"{what}: cutting the holes again failed; nothing was changed")
+    from OCP.ShapeUpgrade import ShapeUpgrade_UnifySameDomain
+
+    cut = Geometry(op.Shape(), name=geo.name, length_unit=geo.length_unit)
+    usd = ShapeUpgrade_UnifySameDomain(op.Shape(), True, True, False)  # (a bore filled and cut again: one face)
+    usd.Build()
+    new = Geometry(usd.Shape(), name=geo.name, length_unit=geo.length_unit)
+    if not BRepCheck_Analyzer(new.shape).IsValid() or new.n_solids != geo.n_solids:
+        raise OperationError(f"{what}: cutting the holes again gave an invalid part; nothing was changed")
+    m1 = history_from_algo(op, geo, cut)
+    m2 = history_from_algo(usd.History(), cut, new)
+    return new, {k: m1[k].compose(m2[k]) for k in m1}
+
+
+def _same_face_again(old: Geometry, f: int, new: Geometry) -> int | None:
+    """The face of ``new`` that is old face ``f`` cut again (same kind and surface, at least as large)."""
+    from .select import entity_at
+
+    ft, nt = old.face_table, new.face_table
+    hit = [int(i) for i in entity_at(new, "face", ft.point[f - 1], 1e-6 * max(old.size, 1.0)).ids]
+    for j in hit:
+        if nt.type[j - 1] != ft.type[f - 1]:
+            continue
+        if ft.type[f - 1] == "cylinder" and abs(float(nt.radius[j - 1]) - float(ft.radius[f - 1])) \
+                > 1e-6 * max(1.0, float(ft.radius[f - 1])):
+            continue
+        if ft.type[f - 1] == "cone" and abs(abs(float(nt.half_angle[j - 1])) - abs(float(ft.half_angle[f - 1]))) > 1e-6:
+            continue  # (a cone's reference radius depends on where it was built: its angle does not)
+        if float(nt.area[j - 1]) >= float(ft.area[f - 1]) * (1 - 1e-4):
+            return j
+    return None
+
+
+def _fill_by_rebuild(geo: Geometry, ids: list[int], method: str):
+    """Fill the whole holes ``ids`` make up when OCC cannot fill them alone: fill them together with the
+    holes they run into, then cut those again from their own profiles, as drilled. Checked: every face of a
+    hole cut again is back, the same surface, at least as large. None: not whole holes, or not possible."""
+    idset = set(ids)
+    holes = geo.features._all_holes()
+    whole = [h for h in holes if {int(f) for f in h.faces.ids} <= idset]
+    if not whole or {int(f) for h in whole for f in h.faces.ids} != idset:
+        return None
+    a = geo.adjacency
+    near = {int(b) for f in idset for b in a.pair_b[a.pairs_of(f)].tolist()} - idset
+    keep = [h for h in holes if h not in whole and {int(f) for f in h.faces.ids} & near]
+    if not keep:
+        return None
+    tools = [_hole_tool(k) for k in keep]
+    if any(t is None for t in tools):
+        return None
+    allf = sorted(idset | {int(f) for k in keep for f in k.faces.ids})
+    try:
+        both = _defeature_plain(geo, Selection(geo, "face", allf, None), method)
+    except OperationError:
+        return None
+    new, m2 = _cut_tools(both.geometry, tools, "fill_holes")
+    maps = {k_: both.maps[k_].compose(m2[k_]) for k_ in both.maps}
+    fm = maps["face"]
+    for k in keep:  # the holes cut again are the holes they were: their faces carry over
+        for f in k.faces.ids:
+            j = _same_face_again(geo, int(f), new)
+            if j is None:
+                return None
+            fm.deleted.discard(int(f))
+            fm.generated.pop(int(f), None)
+            fm.modified[int(f)] = [j]
+    rep = {"removed_faces": len(ids), "faces": f"{geo.n_faces} -> {new.n_faces}",
+           "volume_change": float(new.volume() - geo.volume()), "method": "rebuild",
+           "notes": [f"{len(keep)} hole(s) it runs into filled with it and cut again as drilled "
+                     "(OCC could not fill it alone)"]}
+    return ImprintResult(new, maps, {}, rep)
+
+
+def _resize_by_rebuild(geo: Geometry, holes, r: float, keep_seats: bool):
+    """Re-drill ``holes`` at radius ``r`` when filling their bores alone fails (a bore under a conical
+    counterbore floor): fill the whole holes, then cut each again from its own profile with the new bore
+    (and its seats, unless ``keep_seats=False``). None if a hole cannot be rebuilt."""
+    tools = [_hole_tool(h, r_new=r, seats=keep_seats) for h in holes]
+    if any(t is None for t in tools):
+        return None
+    faces = sorted({int(f) for h in holes for f in h.faces.ids})
+    fill = defeature(geo, Selection(geo, "face", faces, None), keep_neighbours=False)
+    new, m2 = _cut_tools(fill.geometry, tools, "resize_holes")
+    maps = {k_: fill.maps[k_].compose(m2[k_]) for k_ in fill.maps}
+    fm = maps["face"]
+    created = sorted(fm.new_ids_without_origin().tolist())
+    nt = new.face_table
+    for h in holes:
+        p = h.params
+        d = np.asarray(p["axis_dir"], float)
+        d = d / np.linalg.norm(d)
+        o = np.asarray(p["axis_origin"], float)
+        mine = [j for j in created if _coaxial(new, j, o, d)]
+        bore = [j for j in mine if nt.type[j - 1] == "cylinder"
+                and abs(float(nt.radius[j - 1]) - r) <= 1e-6 * max(r, 1.0)]
+        if not bore:
+            raise OperationError(f"resize_holes: the {h.callout} could not be re-drilled; nothing was changed")
+        R0 = float(p["radius"])
+        for s_ in p["segments"]:
+            for f in s_["faces"]:
+                f = int(f)
+                fm.deleted.discard(f)
+                fm.generated.pop(f, None)
+                if s_["kind"] == "cylinder" and abs(float(s_["radius"]) - R0) <= 1e-9 * max(1.0, R0):
+                    fm.modified[f] = bore
+                else:
+                    j = _same_face_again(geo, f, new) if keep_seats else None
+                    if j is not None:
+                        fm.modified[f] = [j]
+                    else:
+                        fm.deleted.add(f)
+    rep = {"holes": len(holes), "diameter": 2 * r, "faces": f"{geo.n_faces} -> {new.n_faces}",
+           "volume_change": float(new.volume() - geo.volume()), "method": "rebuild",
+           "notes": ["filled and cut again from the hole's own profile (OCC could not fill the bore alone)"]}
+    return ImprintResult(new, maps, {"holes": created}, rep)

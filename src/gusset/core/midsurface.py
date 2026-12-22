@@ -1472,7 +1472,19 @@ def _chunky_flags(pairs: list[Pair], geo=None) -> list[bool]:
     plate step). With ``geo``, a rib is one plate across the ribs that cross it (its pieces between them
     are no lugs)."""
     ext = _plate_extents(pairs, geo)
-    return [_is_chunky(e, t0, p.thickness, np.sqrt(p.area)) for p, (e, t0) in zip(pairs, ext, strict=True)]
+    out = [_is_chunky(e, t0, p.thickness, np.sqrt(p.area)) for p, (e, t0) in zip(pairs, ext, strict=True)]
+    if geo is not None:  # a whole tube whose wall is as thick as half its mean radius (a standoff round a
+        from .features import _ang_span  # tapped hole: Ø8 / Ø2.5) is no shell: a chunk (a box's rounded
+        ft = geo.face_table  # corner, a quarter of a tube, stays a plate)
+        for i, p in enumerate(pairs):
+            if p.kind == "cylinder" and not out[i]:
+                r_mid = 0.5 * (float(ft.radius[p.a - 1]) + float(ft.radius[p.b - 1]))
+                if p.thickness > TUBE_CHUNKY * r_mid and min(_ang_span(geo, p.a), _ang_span(geo, p.b)) >= 359.0:
+                    out[i] = True
+    return out
+
+
+TUBE_CHUNKY = 0.5  # a tube with a wall thicker than this x its mean radius is a chunk, not a shell
 
 
 def _is_chunky(plate_extent: float, plate_t: float, t: float, own_extent: float) -> bool:
@@ -1616,7 +1628,8 @@ def _lumps(geo, pairs: list[Pair], regions: list[dict], solid_of: dict[int, int]
 
     used = {int(f) for p in pairs for f in (p.a, p.b)}
     taken = {int(f) for r in regions for f in r["faces"]}
-    holes = {int(f) for h in geo.features._all_holes() for f in h.faces.ids}
+    hole_of = {int(f): {int(x) for x in h.faces.ids} for h in geo.features._all_holes() for f in h.faces.ids}
+    holes = set(hole_of)
     a, ft = geo.adjacency, geo.face_table
     cand = [f for f in range(1, geo.n_faces + 1) if f not in used and f not in taken and f not in holes]
     cs = set(cand)
@@ -1652,6 +1665,10 @@ def _lumps(geo, pairs: list[Pair], regions: list[dict], solid_of: dict[int, int]
                 b = int(a.pair_b[k])
                 if b in mine:
                     continue
+                if b in holes:  # a hole that opens only onto the lump (a tapped hole in a post) is inside it
+                    hf = hole_of[b]
+                    if {int(x) for q in hf for x in a.pair_b[a.pairs_of(q)].tolist()} - hf <= mine:
+                        continue
                 if b in taken or on_outer(b, geo.shape_of("edge", int(a.pair_edge[k]))):
                     ok = False
                     break

@@ -661,6 +661,32 @@ def _sig_fits(geometry, f: int, sig, frame: Frame) -> str | None:
     return None
 
 
+def _moved_along_normal(geometry, q, sig, frame: Frame):
+    """(face, shift) of the one plane face of the picked kind, facing the same way and of the same area
+    (1 %), that the recorded point ``q`` moved along that normal lies on - a pad or a plate side when the
+    plate was made thicker or thinner - else (None, 0). Never more than a quarter of the part away."""
+    if sig[0] != "plane" or sig[1] is None or len(sig) < 3 or not sig[2]:
+        return None, 0.0
+    ft = geometry.face_table
+    n = np.asarray(frame.dir(sig[1]), float)
+    n = n / max(np.linalg.norm(n), 1e-300)
+    a0 = float(sig[2])
+    size = max(geometry.size, 1e-12)
+    cand = np.flatnonzero((ft.type == "plane") & (np.asarray(ft.normal, float) @ n >= 1 - 1e-6)
+                          & (np.abs(np.asarray(ft.area, float) - a0) <= 0.01 * a0)) + 1
+    found = []
+    for f in cand.tolist():
+        dz = float(np.dot(np.asarray(ft.point[f - 1], float) - q, n))
+        if not 1e-6 * size < abs(dz) <= 0.25 * size:
+            continue
+        on = [int(i) for i in entity_at(geometry, "face", q + dz * n, 1e-6 * size).ids]
+        if f in on:
+            found.append((abs(dz), f, dz))
+    if len(found) != 1:  # none, or several (stacked faces alike): not guessed
+        return None, 0.0
+    return found[0][1], found[0][2]
+
+
 def _same_support(geometry, f: int, cands, tol: float) -> list[int]:
     """Faces among ``cands`` lying on the surface of face ``f`` (the pieces a split left)."""
     ft = geometry.face_table
@@ -757,7 +783,7 @@ def entities_at(geometry, kind: str, points, tol: float | None = None, missing: 
     stol = 1e-5 * size
     ft = geometry.face_table if kind == "face" else None
     ids: list[int] = []
-    gone, why, changed = 0, [], []
+    gone, why, changed, shifted = 0, [], [], []
     for q, sig in zip(pts, sigs, strict=False):
         hit = [int(i) for i in entity_at(geometry, kind, q, tol).ids]
         if sig is not None and hit:
@@ -766,6 +792,11 @@ def entities_at(geometry, kind: str, points, tol: float | None = None, missing: 
             if not ok:
                 why.append(reasons[0])
             hit = ok
+        if not hit and kind == "face" and sig is not None and outermost is None:  # (an end face: the rule below)
+            f2, dz = _moved_along_normal(geometry, q, sig, fr)
+            if f2 is not None:  # the plate was made thicker or thinner: the face moved along its normal
+                hit = [f2]
+                shifted.append(dz)
         if not hit:
             gone += 1
             continue
@@ -805,6 +836,13 @@ def entities_at(geometry, kind: str, points, tol: float | None = None, missing: 
                 notes.append(msg)
             else:
                 revision_warn(msg + " - check", stacklevel=3)
+    if shifted:
+        msg = (f"select_at: {len(shifted)} picked face(s) not where they were - the same face found moved along its "
+               f"normal by {', '.join(f'{d:+.4g}' for d in shifted[:3])} (made thicker or thinner?)")
+        if notes is not None:
+            notes.append(msg)
+        else:
+            revision_warn(msg + " - check", stacklevel=3)
     if changed:
         msg = f"select_at: {len(changed)} picked face(s) changed ({'; '.join(changed[:3])})"
         if notes is not None:

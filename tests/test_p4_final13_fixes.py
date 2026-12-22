@@ -149,7 +149,9 @@ def _manifold():
 def test_a_valve_manifold_prepares_without_a_crash_and_reads_its_side_port():
     m = gs.Model("m")
     m.import_cad(_manifold())
-    assert "Ø8 THRU, CSK Ø14 x 90°" in [h.callout for h in m.features.holes()]  # (no "exit" break: a drill point)
+    # (no "exit" break: a drill point - one a cross bore broke into, so the port is drilled 25 deep, not through:
+    # round 20, a drill point that meets another hole ends the drilling as drilled)
+    assert "Ø8 x 25 DEEP, 118° drill point, CSK Ø14 x 90°" in [h.callout for h in m.features.holes()]
     _quiet(m.make_mesh_ready, "4 mm")
     m2 = gs.Model("m")
     m2.import_cad(_manifold())

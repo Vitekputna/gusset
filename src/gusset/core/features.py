@@ -628,6 +628,8 @@ def _callout_k(f: Feature, k: float) -> str:
                 continue
             kind_ = "SPOTFACE" if cb["depth"] <= 0.1 * 2 * cb["radius"] else "CBORE"
             text = f"{kind_} Ø{L(2 * cb['radius'])} x {L(cb['depth'])} DEEP"
+            if cb.get("floor_angle"):  # a counterdrill: its floor is a drill point's shoulder
+                text += f" ({_n(cb['floor_angle'])}° floor)"
             twin = next((j for j in range(i + 1, len(cbs)) if j not in done_ and cbs[j].get("end") != cb.get("end")
                          and text == f"{kind_} Ø{L(2 * cbs[j]['radius'])} x {L(cbs[j]['depth'])} DEEP"), None)
             if twin is not None:  # the same seat at both ends (bearing seats)
@@ -665,10 +667,15 @@ def _callout_k(f: Feature, k: float) -> str:
                 k_ = (L(2 * g_["radius"]), L(g_["width"]))
                 gs_[k_] = gs_.get(k_, 0) + 1
             parts += [f"{'' if n_ == 1 else f'{n_}x '}groove Ø{a_} x {w_} wide" for (a_, w_), n_ in gs_.items()]
+        for u_ in p.get("undercuts") or []:  # e.g. "undercut Ø4.1 x 0.4 entry"
+            parts.append(f"undercut Ø{L(2 * u_['radius'])} x {L(u_['depth'])} "
+                         + ("entry" if u_.get("end", entry) == entry else "exit"))
         return ", ".join(parts)
     if f.kind == "fillet":
         return f"R{L(p['radius'])} {'concave' if p['concave'] else 'convex'}, {p['n_faces']} face(s)"
     if f.kind == "chamfer":  # as dimensioned: legs (and the face width, which meshing sees)
+        if p.get("undercut"):
+            return f"undercut Ø{L(2 * p['radius'])} x {L(p['depth'])} at a hole"
         legs = p.get("legs")
         wide = f"{L(p['width'])} wide"
         if not legs:
@@ -738,6 +745,21 @@ class FeatureList(list):
             f.faces.recipe = ["feature_at", kind, base, [float(c) for c in _anchor(geo, f)],
                               float(_feature_scale(f)), _main_radius(f), _probes(geo, f)]
 
+    def __add__(self, other):
+        """``holes(diameter=6) + holes(diameter=8)``: the features of both (once each), a list that replays
+        as both queries; features of another kind give the union of their faces (a selection)."""
+        if not isinstance(other, FeatureList):
+            return NotImplemented
+        if other.kind != self.kind or other.geometry is not self.geometry or other.entity != self.entity:
+            return getattr(self, self.entity + "s") | getattr(other, other.entity + "s")
+        rec = _union_recipe([self._union(self.entity).recipe, other._union(other.entity).recipe])
+        mine = {id(f) for f in self}
+        out = FeatureList(self.geometry, self.kind, [*self, *(f for f in other if id(f) not in mine)], {},
+                          self.entity, recipe=rec)
+        return out
+
+    __or__ = __add__
+
     def _union(self, entity: str) -> Selection:
         ids = sorted({int(i) for f in self for i in f.faces.ids}) if entity == self.entity else []
         recipe = self.recipe
@@ -771,10 +793,19 @@ class FeatureList(list):
         return self._union("edge")
 
     def nearest(self, point) -> Feature:
-        """The feature whose anchor (hole axis midpoint / face centroid) is nearest to ``point``."""
+        """The feature nearest to ``point``: for holes the one whose axis (from entry to bottom) passes
+        nearest - the entry point a hole chart prints picks that hole, not a shorter one whose midpoint
+        happens to be closer - ties going to the nearer entry point; otherwise by anchor (face centroid)."""
         if not len(self):
             raise ValueError(f"no {self.kind}")
         p = _as_point(point)
+        if self.kind == "holes":
+            tol = 1e-6 * max(self.geometry.size, 1e-300)
+
+            def key(f):
+                return (round(_hole_distance(f, p) / tol), float(np.linalg.norm(f.entry_point - p)))
+
+            return min(self, key=key)
         return min(self, key=lambda f: float(np.linalg.norm(_anchor(self.geometry, f) - p)))
 
     @property
@@ -1320,6 +1351,15 @@ class FeatureFinder:
                                    {"width": float(slant), "length": 2 * np.pi * r[1], "angles": [ha],
                                     "legs": [r[1] - r[0], float(slant * np.cos(np.radians(ha)))],
                                     "convex": True}))
+        for h in self._all_holes():  # small entry undercuts: removed by re-drilling the bore to the face
+            for u_ in h.params.get("undercuts") or []:
+                w_ = max(u_["slant"], u_["radius"] - u_["r_mouth"])
+                if w_ <= wmax and u_["radius"] - u_["r_mouth"] <= BREAK_RATIO * u_["r_mouth"]:
+                    out.append(Feature("chamfer", Selection(g, "face", sorted(u_["faces"]), None),
+                                       {"width": float(w_), "length": 2 * np.pi * u_["radius"], "angles": [],
+                                        "convex": False, "hole": True, "edge_break": True, "undercut": True,
+                                        "legs": [u_["radius"] - u_["r_mouth"], u_["depth"]],
+                                        "radius": u_["radius"], "depth": u_["depth"]}))
         for h in self._all_holes():  # narrow cones at hole entries (edge breaks - a countersink is the
             for seg in h.params["segments"]:  # screw's seat, part of the hole's callout, not a chamfer)
                 if seg["kind"] == "cone" and seg["open"] and seg["slant"] <= wmax \
@@ -2185,9 +2225,13 @@ def _describe_hole(g, comp: list[int], d, o, tol, axis_group=None) -> Feature | 
                 r_min, r_max = (0.0 if tip else lo_), hi_
                 trimmed = True
             slant = (r_max - r_min) / max(np.sin(np.radians(ha)), 1e-12)
+            rims = {}  # axial place of its widest and narrowest circle (which way it widens)
+            for x in e:
+                if g.edge_table.type[x - 1] == "circle" and not g.edge_table.degenerated[x - 1]:
+                    rims[float(g.edge_table.radius[x - 1])] = float(np.mean(_edge_points(g, int(x), 3) @ d - o @ d))
             segs.append({"kind": "cone", "faces": [f], "half_angle": ha, "r_min": r_min, "r_max": r_max,
                          "t0": t0, "t1": t1, "slant": float(slant), "open": not tip, "tip": tip,
-                         "trimmed": trimmed})
+                         "trimmed": trimmed, "rims": rims})
         elif typ in ("torus", "sphere"):
             segs.append({"kind": typ, "faces": [f], "radius": float(ft.radius2[f - 1] if typ == "torus"
                                                                     else ft.radius[f - 1]), "t0": t0, "t1": t1})
@@ -2209,18 +2253,35 @@ def _describe_hole(g, comp: list[int], d, o, tol, axis_group=None) -> Feature | 
     span = tmax - tmin
     # open ends = where the hole meets faces outside it; an end without such edges is closed,
     # whatever closes it (flat, drill point, ball end, filleted bottom, anything else)
-    entry_t, entry_faces = [], set()
+    entry_t, entry_faces, entry_by = [], set(), []
     for f in comp:
         for b, e in _neighbors(g, f):
             if b in member:
                 continue
             entry_faces.add(b)
             pts = _edge_points(g, e)
-            entry_t += ((pts - o) @ d).tolist()
+            ts_ = ((pts - o) @ d).tolist()
+            entry_t += ts_
+            entry_by += [(t_, b) for t_ in ts_]
     # an end is open when an entry edge reaches it (inclined entries are sampled along the edge)
     eps = max(1e-6 * max(g.size, 1.0), 0.05 * span)
     open_lo = bool(entry_t) and min(entry_t) <= tmin + eps
     open_hi = bool(entry_t) and max(entry_t) >= tmax - eps
+
+    def into_other_hole(b):  # another hole's bore or drill point
+        return _opens_into_bore(g, b) or (ft.type[b - 1] == "cone" and _is_concave_cone(g, b))
+
+    # a drill point that another hole broke into (two drill points that meet: a drilled elbow) still ends
+    # the drilling there - blind, as drilled, not open
+    for end_, t_end in (("min", tmin), ("max", tmax)):
+        tip_here = any(s_["kind"] == "cone" and s_.get("tip") and abs((s_["t0"] if end_ == "min" else s_["t1"])
+                                                                     - t_end) <= eps for s_ in segs)
+        near = {b for t_, b in entry_by if abs(t_ - t_end) <= eps}
+        if tip_here and near and all(into_other_hole(b) for b in near):
+            if end_ == "min" and open_hi:
+                open_lo = False
+            elif end_ == "max" and open_lo:
+                open_hi = False
     through = open_lo and open_hi
     if not (open_lo or open_hi):
         return None  # a closed cavity, not a hole
@@ -2299,6 +2360,22 @@ def _describe_hole(g, comp: list[int], d, o, tol, axis_group=None) -> Feature | 
     for s_ in segs:
         s_["at_open_end"] = bool(set(s_["faces"]) & {f for f in comp if any(
             b in real_entry for b, _e in _neighbors(g, f))})
+    # a cone at the mouth that widens *into* the part (narrowest at the face it opens on) is an undercut,
+    # not a chamfer or countersink: removing it as an edge break would close the mouth over the hole
+    undercuts = []
+    for s_ in segs:
+        rims = s_.get("rims") or {}
+        if s_["kind"] != "cone" or not s_.get("open") or not s_["at_open_end"] or len(rims) != 2:
+            continue
+        (r_lo, t_lo), (r_hi, t_hi) = sorted(rims.items())
+        t_mouth = tmax if abs(tmax - 0.5 * (s_["t0"] + s_["t1"])) <= abs(0.5 * (s_["t0"] + s_["t1"]) - tmin) else tmin
+        if abs(t_hi - t_mouth) > abs(t_lo - t_mouth) + 1e3 * tol:
+            s_["kind"] = "undercut"
+            nb_ = {x for f in s_["faces"] for x, _e in _neighbors(g, f)}  # (and the shoulder it stands on)
+            sh = [f for x in segs if x["kind"] == "annulus" and set(x["faces"]) & nb_
+                  and abs(x["r_out"] - r_hi) <= 1e-6 * max(1.0, r_hi) for f in x["faces"]]
+            undercuts.append({"radius": r_hi, "r_mouth": r_lo, "depth": abs(t_hi - t_lo), "slant": s_["slant"],
+                              "end": "max" if t_mouth == tmax else "min", "faces": list(s_["faces"]) + sh})
     # an edge break at the mouth (a convex round, or a cone that is small next to the bore it breaks)
     # does not move the mouth: the cylinder behind it is still at the open end (a counterbore with a
     # rounded or chamfered rim is a counterbore)
@@ -2369,6 +2446,8 @@ def _describe_hole(g, comp: list[int], d, o, tol, axis_group=None) -> Feature | 
     # do not close - its depth is from where the axis meets the boss, the floor is the seat (first: the
     # counterbores below it are as deep as from there)
     run_out: dict = {}
+    in_hole: set[int] = set()
+    entry_swap: dict[int, set] = {}
     for end_, is_open in (("min", open_lo), ("max", open_hi)):
         if not is_open:
             continue
@@ -2395,7 +2474,17 @@ def _describe_hole(g, comp: list[int], d, o, tol, axis_group=None) -> Feature | 
             R = float(ft_.radius[walls[0] - 1])
             t_ref[end_] = t_top
             run_out[end_] = t_top - tmin
-            cbs.append({"radius": R, "depth": abs(t_top - tF), "end": end_, "runs_out": True,
+            # a counterbore that only "runs out" into a neighbouring hole (its walls border nothing but the
+            # entry face and other bores) is a whole counterbore cut by that hole: part of this hole, so
+            # filling the hole fills it (a seat running out of a boss's side stays a spot face of its own)
+            cut_only = all(_opens_into_bore(g, x) or (ft_.type[x - 1] == "plane" and abs(abs(float(np.dot(
+                ft_.normal[x - 1], d))) - 1) <= 1e-9) for x in outer)
+            if cut_only:
+                in_hole |= {int(F), *map(int, walls)}
+                tops = {int(x) for x in outer if ft_.type[x - 1] == "plane"}
+                if tops:  # the hole now opens on the face above the counterbore, not on its floor
+                    entry_swap[int(F)] = tops
+            cbs.append({"radius": R, "depth": abs(t_top - tF), "end": end_, "runs_out": not cut_only,
                         "faces": sorted({int(F), *map(int, walls)})})  # (its floor and walls: spotfaces())
             break
     outer = sorted((s_ for s_ in cb_c if "step" not in s_), key=lambda s_: -s_["radius"])
@@ -2403,8 +2492,15 @@ def _describe_hole(g, comp: list[int], d, o, tol, axis_group=None) -> Feature | 
         b = with_floor(b)
         end = "min" if abs(b["t0"] - tmin) <= abs(tmax - b["t1"]) else "max"
         t_ref.setdefault(end, cb_ref(b, end))
-        cbs.append({"radius": b["radius"], "depth": (t_ref[end] - b["t0"]) if end == "max" else
-                    (b["t1"] - t_ref[end]), "end": end})
+        cb_ = {"radius": b["radius"], "depth": (t_ref[end] - b["t0"]) if end == "max" else
+               (b["t1"] - t_ref[end]), "end": end}
+        nb_ = {x for f in b["faces"] for x, _e in _neighbors(g, f)}
+        for s_ in segs:  # a cone from this wall straight down to the bore: a counterdrill's floor
+            if s_["kind"] == "cone" and not s_.get("tip") and set(s_["faces"]) & nb_ \
+                    and abs(s_["r_max"] - b["radius"]) <= 1e-6 * max(1.0, b["radius"]) \
+                    and abs(s_["r_min"] - radius) <= 1e-6 * max(1.0, radius) and s_["half_angle"] >= 30.0:
+                cb_["floor_angle"] = 2.0 * float(s_["half_angle"])
+        cbs.append(cb_)
     for b in (s_ for s_ in cb_c if "step" in s_):  # inner steps: depth from the same entry plane
         b, end = with_floor(b), b["step"]
         ref = t_ref.get(end, tmax if end == "max" else tmin)
@@ -2472,13 +2568,14 @@ def _describe_hole(g, comp: list[int], d, o, tol, axis_group=None) -> Feature | 
     params = {"radius": radius, "diameter": 2 * radius, "axis_origin": o + d * tmin, "axis_dir": d,
               "depth": span, "bore_depth": bore_depth, "through": through,
               "bottom": bottom, "counterbore": cb, "counterbores": cbs, "countersink": cs,
-              "countersinks": countersinks, "grooves": grooves,
+              "countersinks": countersinks, "grooves": grooves, "undercuts": undercuts,
               "entry_round": entry_round, "entry_chamfer": entry_chamfer,
               "segments": segs, "closed_t": None if through else closed_t - tmin,
-              "entry": Selection(g, "face", sorted(entry_faces), None), "t_range": (tmin, tmax),
+              "entry": Selection(g, "face", sorted((set(entry_faces) - set(entry_swap)) | {
+                  x for v in entry_swap.values() for x in v}), None), "t_range": (tmin, tmax),
               "cyl_range": (cyl_t0 - tmin, cyl_t1 - tmin), "open_end": None if through else
               ("max" if open_hi else "min"), "run_out": run_out}
-    return Feature("hole", Selection(g, "face", sorted(comp), None), params)
+    return Feature("hole", Selection(g, "face", sorted(set(comp) | in_hole), None), params)
 
 
 def _anchor(geo, f: Feature) -> np.ndarray:
