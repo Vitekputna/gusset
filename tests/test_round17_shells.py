@@ -59,7 +59,7 @@ def l_problem(m):
 def test_a_pocketed_base_stays_joined_to_the_wall_across_it(ref):
     m = model(pocketed_l())
     mid = m.midsurface(step_reference=ref)
-    assert mid.warnings == [] and mid.report["checks"] == {"lost_area": [], "false_holes": []}
+    assert mid.warnings == [] and mid.report["checks"] == {"lost_area": [], "false_holes": [], "open_corners": []}
     z = 1.0 if ref == "thinnest" else 3.0
     assert mid.geometry.area() == pytest.approx(100 * 60 + 60 * (50 - z) - np.pi * 25, rel=1e-6)
     mid.model.mesh_geometry(4, order=1, dim=2)

@@ -521,19 +521,79 @@ def _inside(solid, p, tol: float) -> bool:
 
 
 class _Classifier:
-    """Point-in-solid tests against one solid, its explorer built once."""
+    """Point-in-solid tests against one solid. A ray from the point crosses the faces an odd number of times
+    when it is inside: only faces whose boxes the ray meets are intersected (a box test over all faces in
+    numpy, then OCC per face hit), so a test costs about the same on a panel with 300 ribs as on one with 3
+    (OCC's classifier visits every face: midsurfaces grew as n^2). A ray grazing an edge or a face is cast
+    again in another direction; OCC's classifier decides if none is clean."""
+
+    _DIRS = np.array([[0.5773, 0.6123, 0.5401], [-0.4137, 0.7251, 0.5506], [0.6611, -0.3907, 0.6406],
+                      [-0.7071, -0.4472, 0.5477], [0.2236, 0.3162, -0.9220]])
 
     def __init__(self, solid, tol: float):
-        from OCP.BRepClass3d import BRepClass3d_SolidClassifier
+        from OCP.Bnd import Bnd_Box
+        from OCP.BRepBndLib import BRepBndLib
 
-        self.c = BRepClass3d_SolidClassifier()
-        self.c.Load(solid)
+        self.solid = solid
         self.tol = tol
+        self.faces = _faces_of(solid)
+        boxes = []
+        for f in self.faces:
+            b = Bnd_Box()
+            BRepBndLib.Add_s(f, b)
+            b.Enlarge(10 * tol)
+            lo, hi = b.CornerMin(), b.CornerMax()
+            boxes.append([lo.X(), lo.Y(), lo.Z(), hi.X(), hi.Y(), hi.Z()])
+        self.lo = np.array([b[:3] for b in boxes]) if boxes else np.zeros((0, 3))
+        self.hi = np.array([b[3:] for b in boxes]) if boxes else np.zeros((0, 3))
+        span = (self.hi.max(axis=0) - self.lo.min(axis=0)) if boxes else np.ones(3)
+        self.L = float(np.linalg.norm(span)) * 2 + 1.0
+        self.ints: dict[int, object] = {}
+        self.c = None
+
+    def _hits(self, p, d):
+        """Crossings of the ray p + s d (s > 0) with the faces; None if one grazes (on an edge)."""
+        from OCP.gp import gp_Dir, gp_Lin, gp_Pnt
+        from OCP.IntCurvesFace import IntCurvesFace_Intersector
+        from OCP.TopAbs import TopAbs_IN
+
+        with np.errstate(divide="ignore", invalid="ignore"):
+            inv = 1.0 / d
+            t1 = (self.lo - p) * inv
+            t2 = (self.hi - p) * inv
+        t1 = np.where(np.isnan(t1), -np.inf, t1)
+        t2 = np.where(np.isnan(t2), np.inf, t2)
+        tmin = np.minimum(t1, t2).max(axis=1)
+        tmax = np.maximum(t1, t2).min(axis=1)
+        cand = np.flatnonzero((tmax >= tmin) & (tmax >= 0))
+        lin = gp_Lin(gp_Pnt(*map(float, p)), gp_Dir(*map(float, d)))
+        n = 0
+        for k in cand.tolist():
+            it = self.ints.get(k)
+            if it is None:
+                it = self.ints[k] = IntCurvesFace_Intersector(self.faces[k], self.tol)
+            it.Perform(lin, 0.0, self.L)
+            for j in range(1, it.NbPnt() + 1):
+                if it.WParameter(j) <= self.tol:
+                    return -1  # on the face itself: not inside (as OCC's classifier has it: ON, not IN)
+                if it.State(j) != TopAbs_IN:
+                    return None  # on a face's boundary: counted twice or not at all
+                n += 1
+        return n
 
     def inside(self, p) -> bool:
+        p = np.asarray(p, float)
+        for d in self._DIRS:
+            n = self._hits(p, d / np.linalg.norm(d))
+            if n is not None:
+                return n >= 0 and n % 2 == 1
+        from OCP.BRepClass3d import BRepClass3d_SolidClassifier
         from OCP.gp import gp_Pnt
         from OCP.TopAbs import TopAbs_IN
 
+        if self.c is None:
+            self.c = BRepClass3d_SolidClassifier()
+            self.c.Load(self.solid)
         self.c.Perform(gp_Pnt(*map(float, p)), self.tol)
         return self.c.State() == TopAbs_IN
 
@@ -891,6 +951,113 @@ def _planar_overlap(geo, fa: int, fb: int, shift, tol, cache: dict):
     return None
 
 
+def _outer_width(face) -> float:
+    """Local width of a face, holes ignored: 2 A / P of the region inside its outer wire (a strip of
+    width w gives w, a disc its radius)."""
+    from OCP.BRep import BRep_Tool
+    from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeFace
+    from OCP.BRepGProp import BRepGProp
+    from OCP.BRepTools import BRepTools
+    from OCP.GProp import GProp_GProps
+
+    w = BRepTools.OuterWire_s(face)
+    g = GProp_GProps()
+    BRepGProp.LinearProperties_s(w, g)
+    per = g.Mass()
+    if per <= 0:
+        return np.inf
+    full = BRepBuilderAPI_MakeFace(BRep_Tool.Surface_s(face), w).Face()
+    return 2.0 * _area(full) / per
+
+
+def _cut_many(a, tools):
+    """``a`` minus every one of ``tools`` (each its own argument: overlapping tools are fine)."""
+    from OCP.BRepAlgoAPI import BRepAlgoAPI_Cut
+
+    from .ops import _to_list
+
+    op = BRepAlgoAPI_Cut()
+    op.SetArguments(_to_list([a]))
+    op.SetTools(_to_list(list(tools)))
+    op.SetRunParallel(True)
+    op.Build()
+    return op.Shape() if op.IsDone() else None
+
+
+def _slab(q: Pair, geo):
+    """The material of a wall pair as a prism: its mid face thickened by its thickness."""
+    from OCP.BRepPrimAPI import BRepPrimAPI_MakePrism
+    from OCP.gp import gp_Vec
+
+    n = np.asarray(geo.face_table.normal[q.a - 1], float)
+    h = 0.5 * q.thickness * (1 + 1e-6)
+    base = _translate(q.mid, -h * n)
+    return BRepPrimAPI_MakePrism(base, gp_Vec(*(2 * h * n))).Shape()
+
+
+def _drop_wall_ends(geo, pairs: list[Pair]) -> list[Pair]:
+    """Pairs one of whose faces runs over the end of a wall (a rib's top between the rib's walls, the top of
+    an isogrid's webs) lose that strip: across a 3 mm rib's top and the plate's bottom 13 mm below there is
+    no plate - the rib is one, between its walls - only a strip counted twice (crossing ribs: 33 % too
+    stiff). What is left of the pair and narrower than half its height above the plate its other face
+    belongs to goes too (where two ribs cross); a wide part stays (an isogrid's rim), and so do pads wider
+    than high and the base running on behind a wall."""
+    from .features import _perimeters
+
+    ft, a = geo.face_table, geo.adjacency
+    perim = _perimeters(geo)
+    by_face: dict[int, list[int]] = {}
+    for i, p in enumerate(pairs):
+        for f in (p.a, p.b):
+            by_face.setdefault(int(f), []).append(i)
+    out = []
+    for i, p in enumerate(pairs):
+        if p.kind != "plane":
+            out.append(p)
+            continue
+        new = p
+        for F, other in ((p.a, p.b), (p.b, p.a)):
+            nb = {int(b) for b in a.pair_b[a.pairs_of(int(F))].tolist()}
+            walls = [pairs[j] for j in sorted({j for b in nb for j in by_face.get(b, [])}) if j != i
+                     and pairs[j].kind == "plane" and int(pairs[j].a) in nb and int(pairs[j].b) in nb
+                     and abs(float(np.dot(ft.normal[pairs[j].a - 1], ft.normal[F - 1]))) < 1e-6]
+            if not walls:
+                continue
+            base = [pairs[j].thickness for j in by_face.get(int(other), []) if j != i]
+            h = p.thickness - (min(base) if base else 0.0)
+            w = 2.0 * float(ft.area[F - 1]) / max(float(perim[F - 1]), 1e-300)
+            if not w < h * (1 - 1e-6):
+                continue
+            rest = _cut_many(new.mid, [_slab(q, geo) for q in walls])  # (one Boolean, every wall a tool)
+            keep = []
+            for f in _faces_of(rest) if rest is not None else []:
+                g_ = _edges_of(f)
+                from OCP.BRepGProp import BRepGProp
+                from OCP.GProp import GProp_GProps
+
+                gp_ = GProp_GProps()
+                BRepGProp.LinearProperties_s(f, gp_)
+                if gp_.Mass() > 0 and g_ and 2.0 * _area(f) / gp_.Mass() >= 0.5 * h:
+                    keep.append(f)
+            new = None if not keep else Pair(p.a, p.b, p.thickness, p.kind, _compound(keep),
+                                              sum(_area(f) for f in keep))
+            break
+        if new is not None:
+            out.append(new)
+    return out
+
+
+def _through(cls, pts, dirs, t: float) -> bool:
+    """Material all through the thickness at each point (``dirs``: across the plate), not only at its
+    middle: the far sides of two fins with a third between them face each other across air, and the
+    middle of that gap is inside the fin between."""
+    for p, d in zip(pts, dirs, strict=True):
+        for s in (-0.35, 0.0, 0.35):
+            if not cls.inside(p + s * t * d):
+                return False
+    return True
+
+
 def _solid_of(geo) -> dict[int, int]:
     out = {}
     for s in range(1, geo.n_solids + 1):
@@ -911,6 +1078,12 @@ def find_pairs(geo: Geometry, max_thickness: float | None = None, exclude=()) ->
     cyls = [f for f in range(1, geo.n_faces + 1) if ft.type[f - 1] == "cylinder" and f not in excl]
     others = [f for f in range(1, geo.n_faces + 1) if ft.type[f - 1] in OFFSET_KINDS and f not in excl]
     pairs: list[Pair] = []
+    classifiers: dict[int, _Classifier] = {}
+
+    def cls_of(s):
+        if s not in classifiers:
+            classifiers[s] = _Classifier(geo.shape_of("solid", s), tol)
+        return classifiers[s]
 
     def size_of(f):
         return float(np.sqrt(ft.area[f - 1]))
@@ -940,10 +1113,10 @@ def find_pairs(geo: Geometry, max_thickness: float | None = None, exclude=()) ->
         if area <= 1e-6 * min(ft.area[fa - 1], ft.area[fb - 1]):
             continue
         mid = _translate(ov, -0.5 * t * na)
-        pts = _sample_points(_faces_of(mid)[0], 5) if _faces_of(mid) else np.zeros((0, 3))
-        solid = geo.shape_of("solid", solid_of[fa])
-        if not len(pts) or not all(_inside(solid, p, tol) for p in pts[:5]):
-            continue  # facing each other across air (e.g. the outer faces of a channel)
+        pts = np.vstack([_sample_points(f, 5)[:5] for f in _faces_of(mid)]) if _faces_of(mid) else np.zeros((0, 3))
+        cls = cls_of(solid_of[fa])
+        if not len(pts) or not _through(cls, pts[:10], [na] * len(pts[:10]), t):
+            continue  # facing each other across air (the outer faces of a channel, fins with one between)
         pairs.append(Pair(fa, fb, _snap(t), "plane", mid, area))
     for fa, fb in _cyl_candidates(geo, cyls, solid_of):
         ra, rb = float(ft.radius[fa - 1]), float(ft.radius[fb - 1])
@@ -960,14 +1133,16 @@ def find_pairs(geo: Geometry, max_thickness: float | None = None, exclude=()) ->
         area = _area(mid)
         if area <= 1e-6 * min(ft.area[fa - 1], ft.area[fb - 1]):
             continue
-        pts = _sample_points(_faces_of(mid)[0], 5)
-        solid = geo.shape_of("solid", solid_of[fa])
-        if not len(pts) or not all(_inside(solid, p, tol) for p in pts[:5]):
+        pts = _sample_points(_faces_of(mid)[0], 5)[:5]
+        ax_o, ax_d = ft.axis_origin[outer - 1], ft.axis_dir[outer - 1] / np.linalg.norm(ft.axis_dir[outer - 1])
+        rad = [(q - ax_o) - np.dot(q - ax_o, ax_d) * ax_d for q in pts]
+        rad = [v / max(np.linalg.norm(v), 1e-300) for v in rad]
+        if not len(pts) or not _through(cls_of(solid_of[fa]), pts, rad, t):
             continue
         pairs.append(Pair(outer, inner, _snap(t), "cylinder", mid, area))
     if len(others) >= 2:
         pairs += _offset_pairs(geo, others, solid_of, max_thickness, tol)
-    return pairs
+    return _drop_wall_ends(geo, pairs)
 
 
 def _offset_candidates(geo, faces, solid_of, cap_of, tol):
@@ -1271,7 +1446,7 @@ def _cyl_mid_analytic(fo, fi, t: float):
 # 2. chunks: left out before extraction, the material they stand for measured
 # ======================================================================================
 
-def _split_chunky(pairs: list[Pair], keep_chunky) -> tuple[list[Pair], list[Pair]]:
+def _split_chunky(pairs: list[Pair], keep_chunky, geo=None) -> tuple[list[Pair], list[Pair]]:
     """(plates, chunks). ``keep_chunky``: False (leave every chunky pair out), True (keep all), or
     solid face ids / a selection - chunky pairs with a face in it are kept."""
     if keep_chunky is True:
@@ -1280,22 +1455,23 @@ def _split_chunky(pairs: list[Pair], keep_chunky) -> tuple[list[Pair], list[Pair
     if keep_chunky not in (False, None):
         ids = getattr(keep_chunky, "ids", keep_chunky)
         keep_faces = {int(f) for f in np.asarray(ids).ravel()}
-    flags = _chunky_flags(pairs)
+    flags = _chunky_flags(pairs, geo)
     plates, chunks = [], []
     for i, p in enumerate(pairs):
         (chunks if flags[i] and not ({p.a, p.b} & keep_faces) else plates).append(p)
     return plates, chunks
 
 
-def _chunky_flags(pairs: list[Pair]) -> list[bool]:
+def _chunky_flags(pairs: list[Pair], geo=None) -> list[bool]:
     """Per pair: is it a chunk rather than (part of) a plate? Pairs sharing a solid face are one plate
     (a washer ring and the rest of the plate face, a pad or lip and the plate under it), judged by the
     thickness of its largest pair; then each pair by what it adds to that plate: a pad standing ``h``
     above it is a chunk when narrower than 4 h (a 1.5 mm washer pad on a 3 mm plate is plate, a boss
     6 mm high and 16 mm across is a chunk, and so is a wall's top paired with the plate's bottom), a
     thinner region when narrower than 4 x its own thickness (a counterbore floor; a pocket floor is a
-    plate step)."""
-    ext = _plate_extents(pairs)
+    plate step). With ``geo``, a rib is one plate across the ribs that cross it (its pieces between them
+    are no lugs)."""
+    ext = _plate_extents(pairs, geo)
     return [_is_chunky(e, t0, p.thickness, np.sqrt(p.area)) for p, (e, t0) in zip(pairs, ext, strict=True)]
 
 
@@ -1309,9 +1485,10 @@ def _is_chunky(plate_extent: float, plate_t: float, t: float, own_extent: float)
     return False
 
 
-def _plate_extents(pairs: list[Pair]) -> list[tuple[float, float]]:
-    """Per pair: (extent, thickness) of the plate it is part of (pairs sharing a solid face): extent =
-    sqrt(summed overlap area), thickness = that of the group's largest pair."""
+def _plate_extents(pairs: list[Pair], geo=None) -> list[tuple[float, float]]:
+    """Per pair: (extent, thickness) of the plate it is part of (pairs sharing a solid face, and with
+    ``geo`` the pieces of a wall on either side of a wall crossing it): extent = sqrt(summed overlap
+    area), thickness = that of the group's largest pair."""
     parent = list(range(len(pairs)))
 
     def find(i):
@@ -1327,6 +1504,9 @@ def _plate_extents(pairs: list[Pair]) -> list[tuple[float, float]]:
                 parent[find(i)] = find(by_face[f])
             else:
                 by_face[f] = i
+    if geo is not None:
+        for i, j in _across_crossings(pairs, geo):
+            parent[find(i)] = find(j)
     area: dict[int, float] = {}
     big: dict[int, tuple[float, float]] = {}
     for i, p in enumerate(pairs):
@@ -1335,6 +1515,58 @@ def _plate_extents(pairs: list[Pair]) -> list[tuple[float, float]]:
         if p.area > big.get(r, (-1.0, 0.0))[0]:
             big[r] = (p.area, p.thickness)
     return [(float(np.sqrt(area[find(i)])), big[find(i)][1]) for i in range(len(pairs))]
+
+
+def _across_crossings(pairs: list[Pair], geo) -> list[tuple[int, int]]:
+    """Plane pairs on one mid plane with one thickness that end on the two faces of a wall standing across
+    them, one on either side of it: the pieces of one rib where another crosses it (the solid's rib side
+    faces stop at the crossing). A row of tabs on a plate is not joined: the plate is under them, not
+    between them."""
+    ft, adj = geo.face_table, geo.adjacency
+    pair_of: dict[int, list[int]] = {}
+    plane = {}
+    for i, p in enumerate(pairs):
+        if p.kind != "plane" or ft.type[p.a - 1] != "plane" or ft.type[p.b - 1] != "plane":
+            continue
+        n = np.asarray(ft.normal[p.a - 1], float)
+        n = n / np.linalg.norm(n)
+        k = int(np.argmax(np.abs(n)))
+        n = n if n[k] > 0 else -n
+        d = 0.5 * float(n @ (np.asarray(ft.point[p.a - 1], float) + np.asarray(ft.point[p.b - 1], float)))
+        plane[i] = (n, d)
+        for f in (p.a, p.b):
+            pair_of.setdefault(int(f), []).append(i)
+    def touching(f):  # faces sharing an edge with f, or with a blend (a face in no pair) between them
+        out = set()
+        for g in adj.face_neighbors(f):
+            g = int(g)
+            out.add(g)
+            if g not in pair_of and ft.type[g - 1] in ("cylinder", "torus", "bspline", "cone"):
+                out |= {int(h) for h in adj.face_neighbors(g)}
+        return out - {f}
+
+    out = []
+    for r, (nr, dr) in plane.items():
+        side = {}
+        for f in (pairs[r].a, pairs[r].b):
+            for g in touching(int(f)):
+                for i in pair_of.get(int(g), []):
+                    if i == r or i not in plane:
+                        continue
+                    c = np.asarray(ft.centroid[int(g) - 1], float)
+                    side.setdefault(i, set()).add(int(np.sign(float(nr @ c) - dr)))
+        near = [i for i in side if abs(float(plane[i][0] @ nr)) < 0.1]  # pieces square to the crossing wall
+        for x in range(len(near)):
+            i = near[x]
+            ni, di = plane[i]
+            tol = 1e-3 * min(pairs[i].thickness, pairs[r].thickness)
+            for j in near[x + 1:]:
+                nj, dj = plane[j]
+                if (abs(pairs[i].thickness - pairs[j].thickness) <= tol and float(ni @ nj) > 1 - 1e-9
+                        and abs(di - dj) <= tol and side[i] != side[j] and 0 not in side[i] | side[j]
+                        and len(side[i]) == 1 and len(side[j]) == 1):
+                    out.append((i, j))
+    return out
 
 
 def _chunk_regions(geo, chunks: list[Pair], solid_of: dict[int, int]) -> list[dict]:
@@ -1371,6 +1603,65 @@ def _chunk_regions(geo, chunks: list[Pair], solid_of: dict[int, int]) -> list[di
         fs = sorted({f for i in idx for f in faces_of[i]})
         bb = ft.bbox[np.asarray(fs) - 1]
         out.append({"pairs": [chunks[i] for i in idx], "faces": fs, "body": solid_of.get(fs[0], 1),
+                    "box": np.r_[bb[:, :3].min(axis=0), bb[:, 3:].max(axis=0)]})
+    return out
+
+
+def _lumps(geo, pairs: list[Pair], regions: list[dict], solid_of: dict[int, int]) -> list[dict]:
+    """Solid lumps no pair stands for (a post or block standing on a plate, with no bore, so no wall pair
+    either): connected faces that are in no pair, no chunky region and no hole, standing on inner loops of
+    the faces around them (a plate's own side faces run along outer loops). Returned like chunky regions;
+    the report keeps those with material the shell does not carry."""
+    from OCP.BRepTools import BRepTools
+
+    used = {int(f) for p in pairs for f in (p.a, p.b)}
+    taken = {int(f) for r in regions for f in r["faces"]}
+    holes = {int(f) for h in geo.features._all_holes() for f in h.faces.ids}
+    a, ft = geo.adjacency, geo.face_table
+    cand = [f for f in range(1, geo.n_faces + 1) if f not in used and f not in taken and f not in holes]
+    cs = set(cand)
+    parent = {f: f for f in cand}
+
+    def find(x):
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    for f in cand:
+        for k in a.pairs_of(f):
+            b = int(a.pair_b[k])
+            if b in cs:
+                parent[find(f)] = find(b)
+    comps: dict[int, list[int]] = {}
+    for f in cand:
+        comps.setdefault(find(f), []).append(f)
+    outer: dict[int, list] = {}
+
+    def on_outer(face: int, edge) -> bool:
+        if face not in outer:
+            outer[face] = _edges_of(BRepTools.OuterWire_s(geo.shape_of("face", face)))
+        return any(edge.IsSame(x) for x in outer[face])
+
+    out = []
+    for comp in comps.values():
+        mine = set(comp)
+        ok, n_b = True, 0
+        for f in comp:
+            for k in a.pairs_of(f):
+                b = int(a.pair_b[k])
+                if b in mine:
+                    continue
+                if b in taken or on_outer(b, geo.shape_of("edge", int(a.pair_edge[k]))):
+                    ok = False
+                    break
+                n_b += 1
+            if not ok:
+                break
+        if not ok or not n_b:
+            continue
+        bb = ft.bbox[np.asarray(comp) - 1]
+        out.append({"pairs": [], "faces": sorted(comp), "body": solid_of.get(comp[0], 1), "lump": True,
                     "box": np.r_[bb[:, :3].min(axis=0), bb[:, 3:].max(axis=0)]})
     return out
 
@@ -2336,7 +2627,7 @@ def extract(geo: Geometry, max_thickness: float | None = None, extension: float 
     if drop:
         excluded += [p for p in all_pairs if id(p) in drop]
         all_pairs = [p for p in all_pairs if id(p) not in drop]
-    pairs, chunks = _split_chunky(all_pairs, keep_chunky)
+    pairs, chunks = _split_chunky(all_pairs, keep_chunky, geo)
     if not pairs:
         if chunks:
             raise MidsurfaceError(f"all {len(chunks)} face pairs are chunky (extent < {CHUNKY_RATIO:g} x thickness): "
@@ -2386,6 +2677,7 @@ def extract(geo: Geometry, max_thickness: float | None = None, extension: float 
         outlines.setdefault(body, []).extend(lines)
 
     # ---- trim each body (or each cluster of touching bodies) against itself ------------------
+    sharp = _sharpened(geo, pairs)  # (outer corner rounds off: walls reach the line where they meet)
     contacts = find_contacts(geo, tol) if geo.n_solids > 1 else []
     clusters = [[s] for s in range(1, geo.n_solids + 1)]
     if connect == "merge" and contacts:
@@ -2398,7 +2690,8 @@ def extract(geo: Geometry, max_thickness: float | None = None, extension: float 
     for ci, idx in sorted(by_cluster.items()):
         cl = clusters[ci]
         if len(cl) == 1:
-            solid = geo.shape if geo.n_solids == 1 else geo.shape_of("solid", cl[0])
+            src = sharp if sharp is not None and sharp.n_solids == geo.n_solids else geo
+            solid = src.shape if geo.n_solids == 1 else src.shape_of("solid", cl[0])
             _trim_group(idx, solid, exts, units, pairs, outlines.get(cl[0], []), pieces_of, warnings, cl[0])
             _fill_air_regions(solid, idx, units, exts, pairs, groups, pieces_of, tol)
             continue
@@ -2419,11 +2712,12 @@ def extract(geo: Geometry, max_thickness: float | None = None, extension: float 
     cand: list[tuple[int, int, object]] = []  # (unit index, pair index, piece)
     over: list[bool] = []  # piece overlaps its own original mid face
     for i, (pcs, u) in enumerate(zip(pieces_of, units, strict=True)):
+        probes = [_FaceProbe(m, tol) for m in u.originals] if pcs else []  # (once per unit: UV tests, boxed)
         for pc in pcs:
             pc = _occ.DOWNCAST["face"](pc)
             pts = _sample_points(pc)
             cand.append((i, u.pairs[0], pc))
-            over.append(bool(len(pts)) and any(_point_in_face(m, q, 10 * tol) for q in pts for m in u.originals))
+            over.append(bool(len(pts)) and any(pr.contains(q) for q in pts for pr in probes))
     was_over = list(over)
     kept_idx = _rejoin_cut_pieces(cand, over, pairs, tol, units, groups)
     for c in sorted(set(np.flatnonzero(was_over).tolist()) - kept_idx):  # a foot inside a stepped plate: the plate's
@@ -2516,13 +2810,99 @@ def extract(geo: Geometry, max_thickness: float | None = None, extension: float 
     _report(res, geo, solid_of, groups, _chunk_regions(geo, chunks, solid_of), contacts, units, keep, keep_units,
             tol, checks, connect)
     tmin = min(p.thickness for p in pairs)
-    lost_r = [float(f.params["radius"]) for f in fil if f.params.get("concave") and f.params["radius"] >= 0.5 * tmin]
+    used = {int(f) for p in pairs for f in (p.a, p.b)}  # (a bend's inner radius paired with its outer is in)
+    lost_r = [float(f.params["radius"]) for f in fil if f.params.get("concave") and f.params["radius"] >= 0.5 * tmin
+              and not {int(x) for x in f.faces.ids} <= used]
     if lost_r:  # they stiffen the junctions of a compact part; a mid surface has none
         res.report["fillets_left_out"] = {"count": len(lost_r), "max_radius": max(lost_r)}
     if steps == "ignore":
         _stepped_warning(pairs, warnings, tol)
     res.report["seconds"] = round(time.perf_counter() - t_start, 4)
     return res
+
+
+def _sharpened(geo, pairs: list[Pair]):
+    """The part with its outer corner rounds and chamfers taken off where they join two plates (a box
+    corner R4 outside, sharp inside - or its inner round removed for meshing): trimmed against the part
+    as it is, the two walls' mid planes stop where the round cuts them, short of the line where they
+    meet, and the corner stays open. Trimmed against this, they reach it. None: nothing to take off."""
+    from .ops import OperationError, defeature
+
+    a, used = geo.adjacency, {}
+    for i, p in enumerate(pairs):
+        for f in (p.a, p.b):
+            used.setdefault(int(f), set()).add(i)
+    take = []
+    feats = list(geo.features.fillets()) + list(geo.features.chamfers())
+    for fl in feats:
+        if fl.params.get("concave"):
+            continue
+        fs = {int(f) for f in fl.faces.ids}
+        if fs & used.keys():
+            continue  # a round that is a plate itself (the outer face of a corner cylinder pair)
+        blended = {int(a.pair_b[k]) for f in fs for k in a.pairs_of(f)
+                   if int(a.pair_b[k]) not in fs and abs(float(a.pair_angle[k])) < 1.0}
+        if fl.kind == "chamfer" or not blended:  # a chamfer meets its faces at an angle
+            blended = {int(a.pair_b[k]) for f in fs for k in a.pairs_of(f) if int(a.pair_b[k]) not in fs
+                       and int(a.pair_b[k]) in used}
+        owners = [used.get(b) for b in blended]
+        if len(blended) < 2 or any(o is None for o in owners) or len(set().union(*owners)) < 2:
+            continue
+        take += sorted(fs)
+    if not take:
+        return None
+    try:
+        return defeature(geo, Selection(geo, "face", sorted(set(take)), None)).geometry
+    except (OperationError, RuntimeError):
+        return None
+
+
+def _open_corners(res: MidsurfaceResult, tol: float, solid_of=None, merged: bool = False) -> list[dict]:
+    """Free edges of two mid faces at an angle to each other that come closer than the thickness and are
+    not joined (no edge in common): plates that should meet at a corner and do not (an open slit along the
+    corner). Faces of different bodies count only when the bodies were merged."""
+    from scipy.spatial import cKDTree
+
+    out_geo = res.geometry
+    a = out_geo.adjacency
+    body: dict[int, int] = {}
+    for f, src in res.source.items():
+        bs = {(solid_of or {}).get(int(s), 1) for s in src}
+        body[f] = min(bs) if bs else 1
+    nbrs = {f: {int(b) for b in a.pair_b[a.pairs_of(f)].tolist()} for f in range(1, out_geo.n_faces + 1)}
+    free = np.flatnonzero(np.diff(a.edge_faces.ptr) == 1) + 1
+    if len(free) < 2:
+        return []
+    pts, owner = [], []
+    for e in free:
+        if out_geo.edge_table.degenerated[e - 1]:
+            continue
+        f = int(a.edge_faces.row(int(e))[0])
+        for q in _edge_samples(out_geo.shape_of("edge", int(e)), 7):
+            pts.append(q)
+            owner.append((f, int(e)))
+    if len(pts) < 2:
+        return []
+    pts = np.asarray(pts, float)
+    tmax = max(res.thickness.values()) if res.thickness else 0.0
+    tree = cKDTree(pts)
+    found: dict[tuple[int, int], dict] = {}
+    for i, j in tree.query_pairs(r=max(tmax, 10 * tol)):
+        (fi, _ei), (fj, _ej) = owner[i], owner[j]
+        if fi == fj or fj in nbrs.get(fi, ()) or (not merged and body.get(fi) != body.get(fj)):
+            continue
+        d = float(np.linalg.norm(pts[i] - pts[j]))
+        t = max(res.thickness.get(fi, 0.0), res.thickness.get(fj, 0.0))
+        if not 10 * tol < d < 0.75 * t:
+            continue
+        ni = _surface_normal_at(out_geo.shape_of("face", fi), pts[i])
+        nj = _surface_normal_at(out_geo.shape_of("face", fj), pts[j])
+        if not (np.isfinite(ni).all() and np.isfinite(nj).all()) or abs(float(np.dot(ni, nj))) > np.cos(np.radians(20)):
+            continue
+        key = (min(fi, fj), max(fi, fj))
+        if key not in found or d < found[key]["gap"]:
+            found[key] = {"faces": key, "gap": d, "at": [float(x) for x in 0.5 * (pts[i] + pts[j])]}
+    return sorted(found.values(), key=lambda x: x["faces"])
 
 
 def _coplanar_outlines(geo, units, solid_of, outlines, tol: float) -> None:
@@ -2804,7 +3184,7 @@ def _report(res: MidsurfaceResult, geo, solid_of, groups, regions, contacts, uni
     # shell model misrepresents
     # a face is chunky when a pair it stands for is (the rule extraction used: its plate judged by
     # the plate's thickness, a pad by its height above it, a thinner region by its own thickness)
-    flags = _chunky_flags(res.pairs) if res.pairs else []
+    flags = _chunky_flags(res.pairs, geo) if res.pairs else []
     chunky_pairs = [{p.a, p.b} for p, fl in zip(res.pairs, flags, strict=True) if fl]
     chunky = [(f, t, float(np.sqrt(ft.area[f - 1]))) for f, t in thickness.items()
               if any(cp <= set(res.source.get(f, [])) for cp in chunky_pairs)]
@@ -2815,24 +3195,31 @@ def _report(res: MidsurfaceResult, geo, solid_of, groups, regions, contacts, uni
                         "chunky regions such as bosses or counterbore floors - exclude them or keep them solid")
     # ---- chunky regions left out: the material they stand for ----------------------------------
     excluded = []
+    regions = list(regions) + _lumps(geo, pairs, regions, solid_of)
     for reg in regions:
         b = reg["body"]
         mids = [(out.shape_of("face", f), thickness[f]) for f in thickness if body_of_face.get(f) == b]
         solid = geo.shape_of("solid", b) if geo.n_solids > 1 else geo.shape
         V, c = _chunk_material(reg, solid, mids, tol)
-        if V <= 1e-6 * max(v_solid, 1e-300):  # all of it under the shell already (a counterbore floor)
+        if V <= (1e-4 if reg.get("lump") else 1e-6) * max(v_solid, 1e-300):  # under the shell already
             continue
+        ext = (max(p.extent for p in reg["pairs"]) if reg["pairs"]
+               else float(np.max(np.asarray(reg["box"][3:]) - np.asarray(reg["box"][:3]))))
         excluded.append({"body": int(b), "pairs": [(p.a, p.b) for p in reg["pairs"]],
                          "thickness": sorted({p.thickness for p in reg["pairs"]}),
-                         "extent": round(max(p.extent for p in reg["pairs"]), 6), "faces": reg["faces"],
+                         "extent": round(ext, 6), "faces": reg["faces"],
                          "volume": float(V), "centroid": [float(x) for x in c],
-                         "box": [float(x) for x in reg["box"]]})
+                         "box": [float(x) for x in reg["box"]], "kind": "lump" if reg.get("lump") else "chunky"})
     if excluded:
         v_exc = sum(e["volume"] for e in excluded)
-        warnings.append(f"{len(excluded)} chunky region(s) left out of the shell (bosses, standoffs, lugs: extent "
-                        f"< {CHUNKY_RATIO:g} x thickness; {100 * v_exc / max(v_solid, 1e-300):.1f} % of the solid's "
+        n_l = sum(1 for e in excluded if e["kind"] == "lump")
+        what = (f"{len(excluded) - n_l} chunky region(s) left out (bosses, standoffs, lugs: extent < "
+                f"{CHUNKY_RATIO:g} x thickness)" if len(excluded) > n_l else "")
+        if n_l:
+            what += (" and " if what else "") + f"{n_l} solid lump(s) no plate stands for left out (posts, blocks)"
+        warnings.append(f"{what} of the shell ({100 * v_exc / max(v_solid, 1e-300):.1f} % of the solid's "
                         "volume): report['excluded_chunky']; to_shells(..., chunky_masses=True) adds them as point "
-                        "masses, keep_chunky=True extracts them")
+                        "masses" + (", keep_chunky=True extracts the chunky ones" if len(excluded) > n_l else ""))
     # ---- per body ------------------------------------------------------------------------------
     bodies = {}
     for s in range(1, geo.n_solids + 1):
@@ -2892,28 +3279,32 @@ def _self_checks(res: MidsurfaceResult, geo, solid_of, units, keep, keep_units, 
     pairs = res.pairs
     for i, u in enumerate(units):
         pcs = [keep[j] for j in kept_of_unit.get(i, [])]
+        probes = [_FaceProbe(pc, tol) for pc in pcs]  # (once per unit; per original only the pieces near it)
         for orig, k in zip(u.originals, u.region_pair, strict=True):
             a0 = _area(orig)
             if a0 <= 0:
                 continue
-            miss = _uncovered(orig, pcs, tol)
+            ob = _FaceProbe(orig, tol).box
+            near = [j for j, pr in enumerate(probes) if np.all(pr.box[:3] <= ob[3:]) and np.all(pr.box[3:] >= ob[:3])]
+            miss = _uncovered(orig, [pcs[j] for j in near], tol, probes=[probes[j] for j in near])
             if miss is None:
                 continue
             area, where = miss
             if area > max(1e-4 * a0, 100 * tol * tol):
                 lost.append({"pair": (pairs[k].a, pairs[k].b), "thickness": pairs[k].thickness,
                              "area": float(area), "fraction": float(area / a0), "at": [float(x) for x in where]})
-    return {"lost_area": lost, "false_holes": _false_holes(res, geo, solid_of, tol)}
+    return {"lost_area": lost, "false_holes": _false_holes(res, geo, solid_of, tol),
+            "open_corners": _open_corners(res, tol, solid_of, res.options.get("connect") == "merge")}
 
 
-def _uncovered(orig, pieces, tol: float, n: int = 400):
+def _uncovered(orig, pieces, tol: float, n: int = 400, probes=None):
     """(area, centroid) of the part of ``orig`` no piece covers, or None if fully covered: exact (a
     Boolean of the face and its kept pieces) up to 400 edges, sampled beyond that (cost independent
     of the hole count; misses only losses below ~1/400 of the face)."""
     if not pieces:
         return _area_centroid(orig)
     pts = _sample_points(orig, n)
-    probes = [_FaceProbe(pc, tol) for pc in pieces]
+    probes = [_FaceProbe(pc, tol) for pc in pieces] if probes is None else probes
     miss = [p for p in pts if not any(pr.contains(p) for pr in probes)] if len(pts) else []
     est = (_area(orig) * len(miss) / len(pts), np.mean(miss, axis=0)) if miss else None
     if len(_edges_of(orig)) <= 400:  # exact area, checked against the samples (a Boolean of faces on
@@ -3014,6 +3405,12 @@ def _check_warnings(res: MidsurfaceResult) -> None:
         a, b = x["pair"]
         res.warnings.append(f"pair {a}/{b}: {x['area']:.4g} ({100 * x['fraction']:.1f} %) of its mid face is missing "
                             f"from the shell near {_fmt(x['at'])} - a corner or a cut-out lost in trimming")
+    oc = ch.get("open_corners", [])
+    if oc:
+        res.warnings.append(f"{len(oc)} corner(s) where two plates come within {max(x['gap'] for x in oc):.3g} of "
+                            "each other and do not meet (an open slit: the part is much softer there) at "
+                            + ", ".join(_fmt(x["at"]) for x in oc[:4]) + (" ..." if len(oc) > 4 else "")
+                            + " - report['checks']['open_corners']")
     fh = ch.get("false_holes", [])
     if fh:
         res.warnings.append(f"{len(fh)} free mid edge(s) with material on both sides (a hole or crack that is not "

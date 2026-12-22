@@ -49,7 +49,7 @@ def test_self_checks_report_the_enclosure_lid_failure_of_round_15(monkeypatch):
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         good = M.extract(geo)
-    assert good.report["checks"] == {"lost_area": [], "false_holes": []}
+    assert good.report["checks"] == {"lost_area": [], "false_holes": [], "open_corners": []}
 
     new_extend = M._extend
 
@@ -91,7 +91,7 @@ def test_enclosure_report_per_body_and_junctions():
     assert set(r.report["bodies"]) == {1, 2}
     assert r.report["bodies"][1]["mass_ratio"] == pytest.approx(0.979, abs=0.01)  # lid (R3 round)
     assert r.report["bodies"][2]["mass_ratio"] == pytest.approx(0.989, abs=0.01)  # base
-    assert r.report["checks"] == {"lost_area": [], "false_holes": []}
+    assert r.report["checks"] == {"lost_area": [], "false_holes": [], "open_corners": []}
     assert _valence(r.geometry)[2] == 24
     assert "body 1" in repr(r) and "body 2" in repr(r)
 
@@ -218,7 +218,7 @@ def test_drafted_box_cones_and_draft(draft):
     assert r.geometry.n_faces == 9
     assert r.report["mass_ratio"] == pytest.approx(1.0, abs=0.02)
     assert _valence(r.geometry)[2] == 16  # conformal junctions: walls, cones and top
-    assert r.report["checks"] == {"lost_area": [], "false_holes": []}
+    assert r.report["checks"] == {"lost_area": [], "false_holes": [], "open_corners": []}
 
 
 def test_torus_elbow_joins_tube_and_flange():
@@ -226,7 +226,7 @@ def test_torus_elbow_joins_tube_and_flange():
     assert r.geometry.n_faces == 3
     assert r.report["mass_ratio"] == pytest.approx(1.0, abs=0.01)
     assert _valence(r.geometry).get(2) == 2
-    assert r.report["checks"] == {"lost_area": [], "false_holes": []}
+    assert r.report["checks"] == {"lost_area": [], "false_holes": [], "open_corners": []}
     assert "torus" in set(r.geometry.face_table.type)
 
 
@@ -247,7 +247,7 @@ def test_contacts_and_merged_assembly_is_conformal():
     cs = M.find_contacts(geo)
     assert cs and all(set(c["bodies"]) == {1, 2} for c in cs)
     r = _mid("enclosure", connect="merge")
-    assert r.report["checks"] == {"lost_area": [], "false_holes": []}
+    assert r.report["checks"] == {"lost_area": [], "false_holes": [], "open_corners": []}
     v = _valence(r.geometry)
     assert v.get(2, 0) > 24  # the lid's walls now end on the base plate
     r.model.mesh_geometry(size=4, order=1, dim=2)

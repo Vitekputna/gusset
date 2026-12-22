@@ -196,11 +196,12 @@ def deck_meta(solver: str, version: str, decks, workdir, backend: str = "", dial
     import hashlib
     from importlib.metadata import PackageNotFoundError
     from importlib.metadata import version as pkg_version
+    from pathlib import Path
 
     try:
         gv = pkg_version("gusset")
     except PackageNotFoundError:
         gv = "unknown"
-    files = [{"file": str(d), "sha256": hashlib.sha256(open(d, "rb").read()).hexdigest()[:16]} for d in decks]
+    files = [{"file": str(d), "sha256": hashlib.sha256(Path(d).read_bytes()).hexdigest()[:16]} for d in decks]
     return {"solver": solver, "solver_version": version, "decks": files, "workdir": str(workdir),
             "gusset_version": gv, "backend": backend, "dialect": dialect}

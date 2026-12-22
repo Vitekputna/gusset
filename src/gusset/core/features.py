@@ -688,6 +688,11 @@ def _callout_k(f: Feature, k: float) -> str:
             " THRU" if p.get("through") else f" x {L(p['depth'])} DEEP")
     if f.kind == "knife_edge":
         return f"CSK Ø{L(2 * p['outer_radius'])} x {_n(2 * p['half_angle'])}° through to Ø{L(2 * p['radius'])}"
+    if f.kind == "taper":
+        return f"tapered bore Ø{L(2 * p['outer_radius'])} / Ø{L(2 * p['radius'])} x {L(p['depth'])} THRU"
+    if p.get("face_groove"):
+        return (f"face groove Ø{L(2 * p['outer_radius'])} / Ø{L(2 * p['inner_radius'])} x "
+                f"{L(p.get('depth', p.get('height', 0.0)))} DEEP")
     if f.kind == "step" and p.get("groove"):
         return f"groove Ø{L(p['diameter'])} x {L(p['width'])} wide ({L(p['height'])} deep)"
     if f.kind == "notch":  # more than half round: a partial bore inside the part (a keyhole), else at an edge
@@ -870,6 +875,14 @@ class FeatureList(list):
         wid = [max(len(h), *(len(r[k]) for r in body)) if body else len(h) for k, h in enumerate(head)]
         out = ["  ".join(h.ljust(w) for h, w in zip(head, wid, strict=True))]
         out += ["  ".join(c.ljust(w) for c, w in zip(r, wid, strict=True)) for r in body]
+        if self.kind == "holes" and not any(v is not None for v in (self.args or {}).values()):
+            fx = self.geometry.features  # round openings that are not holes, so none goes unseen
+            cnt: dict[str, int] = {}
+            for e in [*fx.grooves(), *fx.tapered_bores()]:
+                cnt[e.callout] = cnt.get(e.callout, 0) + 1
+            if cnt:
+                out.append("not holes: " + "; ".join(f"{n}x {c}" for c, n in cnt.items())
+                           + " (features.grooves(), features.tapered_bores())")
         return "\n".join(out)
 
     def __repr__(self) -> str:
@@ -1042,14 +1055,73 @@ class FeatureFinder:
                         and rr.max() <= (1 + BREAK_RATIO) * r_c and _rings_round(g, f, b, d0, o0):
                     groups[k].append(f)
                     break
-        holes = []
+        # a bore closed by a piece of another surface (a riser that ended in a gallery, the gallery filled:
+        # it now ends on the gallery's cylinder) - a face bounded by one bore alone, inside its radius, is
+        # that bore's floor, whatever its type
+        in_any = {f for grp in groups for f in grp}
+        cyl_grp = {f: k for k, grp in enumerate(groups) for f in grp if ft.type[f - 1] == "cylinder"}
+        for f in range(1, g.n_faces + 1):
+            if f in in_any or ft.type[f - 1] == "plane":
+                continue
+            nb = set(a.pair_b[a.pairs_of(f)].tolist())
+            ks = {cyl_grp.get(b) for b in nb}
+            if not nb or None in ks or len(ks) != 1:
+                continue
+            k = ks.pop()
+            d0, o0 = reps[k]
+            r_c = max(float(ft.radius[b - 1]) for b in nb)
+            pts = np.vstack([_edge_points(g, int(e)) for e in a.face_edges.row(f)
+                             if not g.edge_table.degenerated[e - 1]])
+            v = pts - o0
+            if np.linalg.norm(v - np.outer(v @ d0, d0), axis=1).max() <= r_c * (1 + 1e-6):
+                groups[k].append(f)
+        holes, grooves = [], []
         for grp, (d, o) in zip(groups, reps, strict=True):
             for comp in _components(g, grp, d, o, tol):
                 h = _describe_hole(g, comp, d, o, tol, grp)
                 if h is not None:
-                    holes.append(h)
+                    (grooves if h.kind == "groove" else holes).append(h)
         self._cache["holes"] = holes
+        self._cache["face_grooves"] = grooves
         return holes
+
+    def tapered_bores(self) -> FeatureList:
+        """Conical bores open at both ends with no cylinder (a taper reamed hole, a tapered port):
+        ``tapered bore Ø10 / Ø9 x 20 THRU``. Not holes (no bore diameter); listed so none goes unseen."""
+        if "tapers" in self._cache:
+            return self._cache["tapers"]
+        g, ft, a = self.geo, self.geo.face_table, self.geo.adjacency
+        in_holes = {int(f) for h in self._all_holes() for f in h.faces.ids}
+        out = []
+        for f in range(1, g.n_faces + 1):
+            if ft.type[f - 1] != "cone" or f in in_holes or not _is_concave_cone(g, f):
+                continue
+            circ = [e for e in a.face_edges.row(f) if g.edge_table.type[e - 1] == "circle"
+                    and not g.edge_table.degenerated[e - 1]]
+            if len(circ) != 2:
+                continue
+            rr = sorted(float(g.edge_table.radius[e - 1]) for e in circ)
+            ha = abs(float(ft.half_angle[f - 1]))
+            if not (rr[0] > 0 and ha < 30.0):  # (a wide cone is a countersink or a knife edge)
+                continue
+            d = ft.axis_dir[f - 1] / np.linalg.norm(ft.axis_dir[f - 1])
+            o = ft.axis_origin[f - 1]
+            t0, t1 = _axial_range(g, f, d, o)
+            out.append(Feature("taper", Selection(g, "face", [f], None),
+                               {"radius": rr[0], "outer_radius": rr[1], "depth": t1 - t0, "half_angle": ha,
+                                "axis_dir": d, "axis_origin": o}))
+        res = FeatureList(g, "tapered_bores", out, {})
+        self._cache["tapers"] = res
+        return res
+
+    def grooves(self, max_depth=None) -> FeatureList:
+        """Face grooves: an annular channel cut into a face round a coaxial island (an O-ring gland round a
+        port), ``face groove Ø16 / Ø11 x 1.8 DEEP``; ``max_depth`` filters. Not holes; ``steps()`` lists
+        the shallow ones, so ``make_mesh_ready`` removes them with its steps rule."""
+        self._all_holes()
+        md = _length(self.geo, max_depth, "max_depth")
+        out = [x for x in self._cache["face_grooves"] if md is None or x.params["depth"] <= md * (1 + 1e-9)]
+        return FeatureList(self.geo, "grooves", out, {"max_depth": md})
 
     def holes(self, diameter=None, through: bool | None = None, max_depth=None,
               counterbore: bool | None = None, countersink: bool | None = None) -> FeatureList:
@@ -1373,7 +1445,27 @@ class FeatureFinder:
             floor = [b for b in {x for f in core for x, _ in _neighbors(g, f)} - core
                      if ft.type[b - 1] == "plane" and abs(abs(np.dot(ft.normal[b - 1], d)) - 1) < 1e-6
                      and np.all(ft.bbox[b - 1][:3] >= lo) and np.all(ft.bbox[b - 1][3:] <= hi)]
-            faces = sorted(core | set(floor[:1]))
+            blends: set[int] = set()
+            if not floor:  # a floor with a radius round it: the concave blends between walls and floor
+                lo2, hi2 = lo - r, hi + r  # (the floor and its radius lie below the walls)
+                stack = [b for b in {x for f in core for x, _ in _neighbors(g, f)} - core]
+                while stack:
+                    b = stack.pop()
+                    if b in blends or b in core or ft.type[b - 1] not in ("cylinder", "torus") \
+                            or not _blend_concave(g, b) or not (np.all(ft.bbox[b - 1][:3] >= lo2)
+                                                                 and np.all(ft.bbox[b - 1][3:] <= hi2)):
+                        continue
+                    blends.add(b)
+                    stack += [x for x, _ in _neighbors(g, b) if x not in blends]
+                floor = [b for b in {x for f in blends for x, _ in _neighbors(g, f)} - core - blends
+                         if ft.type[b - 1] == "plane" and abs(abs(np.dot(ft.normal[b - 1], d)) - 1) < 1e-6
+                         and np.all(ft.bbox[b - 1][:3] >= lo2) and np.all(ft.bbox[b - 1][3:] <= hi2)] if blends else []
+                if not floor:
+                    blends = set()
+            if floor:  # deep from the mouth to the floor (a radius round the floor shortens the walls)
+                t_f = float(np.dot(np.asarray(ft.point[floor[0] - 1]) - o1, d))
+                t0, t1 = (t0, t_f) if abs(t_f - t0) >= abs(t_f - t1) else (t_f, t1)
+            faces = sorted(core | set(floor[:1]) | blends)
             used |= core
             out.append(Feature("slot", Selection(g, "face", faces, None),
                                {"width": 2 * r, "length": length, "depth": t1 - t0, "through": not floor,
@@ -1576,6 +1668,11 @@ class FeatureFinder:
             out.append(Feature("step", Selection(g, "face", sorted(cset | {cap}), None),
                                {"height": h, "cap": cap, "n_side_faces": len(comp)}))
         out += self._outer_grooves(sl)
+        taken = {int(f) for x in out for f in x.faces.ids}
+        for gr in self.grooves(max_height):  # O-ring face grooves shallower than the limit
+            if not {int(f) for f in gr.faces.ids} & taken:
+                out.append(Feature("step", gr.faces, {"height": gr.params["depth"], "face_groove": True,
+                                                       **{k: gr.params[k] for k in ("outer_radius", "inner_radius")}}))
         return FeatureList(g, "steps", out, {"max_height": float(max_height)})
 
     def _outer_grooves(self, sl: set) -> list:
@@ -1674,6 +1771,9 @@ class FeatureFinder:
         ke = self.knife_edges()
         if ke:
             out["knife_edges"] = len(ke)
+        for k_, fl in (("grooves", self.grooves()), ("tapered_bores", self.tapered_bores())):
+            if len(fl):
+                out[k_] = len(fl)
         return out
 
     def knife_edges(self) -> FeatureList:
@@ -1699,6 +1799,8 @@ class FeatureFinder:
             if any(ft.type[b - 1] == "cylinder" and _opens_into_bore(g, b) for b in nb):
                 continue
             ha = abs(float(ft.half_angle[f - 1]))
+            if ha < 30.0:  # a slim cone through the part is a tapered bore (tapered_bores()), no countersink
+                continue
             out.append(Feature("knife_edge", Selection(g, "face", [f], None),
                                {"radius": rads[0], "outer_radius": rads[1], "half_angle": ha,
                                 "axis_dir": np.asarray(ft.axis_dir[f - 1], float)}))
@@ -2027,9 +2129,19 @@ def _edge_break(g, seg) -> bool:
     return False
 
 
+def _coaxial_face(g, f: int, d, o) -> bool:
+    ft = g.face_table
+    if ft.type[f - 1] not in ("cylinder", "cone", "torus"):
+        return True
+    v = ft.axis_origin[f - 1] - o
+    return (abs(abs(float(np.dot(ft.axis_dir[f - 1], d))) - 1) < 1e-9
+            and np.linalg.norm(v - np.dot(v, d) * d) < 1e-6 * max(g.size, 1.0))
+
+
 def _describe_hole(g, comp: list[int], d, o, tol, axis_group=None) -> Feature | None:
     ft, a = g.face_table, g.adjacency
-    cyl = [f for f in comp if ft.type[f - 1] == "cylinder"]
+    foreign = {f for f in comp if not _coaxial_face(g, f, d, o)}  # a floor on another surface
+    cyl = [f for f in comp if ft.type[f - 1] == "cylinder" and f not in foreign]
     if not cyl:
         return None
     # each cylinder radius must close to 360 degrees
@@ -2046,9 +2158,11 @@ def _describe_hole(g, comp: list[int], d, o, tol, axis_group=None) -> Feature | 
     segs, t_all = [], []
     for f in comp:
         typ = ft.type[f - 1]
-        t0, t1 = _cyl_range(g, f, d, o) if typ == "cylinder" else _axial_range(g, f, d, o)
+        t0, t1 = _cyl_range(g, f, d, o) if typ == "cylinder" and f not in foreign else _axial_range(g, f, d, o)
         t_all += [t0, t1]
-        if typ == "cylinder":
+        if f in foreign:
+            segs.append({"kind": "floor", "faces": [f], "t0": t0, "t1": t1})
+        elif typ == "cylinder":
             segs.append({"kind": "cylinder", "faces": [f], "radius": float(ft.radius[f - 1]), "t0": t0, "t1": t1})
         elif typ == "cone":
             e = a.face_edges.row(f)
@@ -2111,6 +2225,52 @@ def _describe_hole(g, comp: list[int], d, o, tol, axis_group=None) -> Feature | 
     if not (open_lo or open_hi):
         return None  # a closed cavity, not a hole
     closed_t = tmax if open_lo else tmin
+    # a bore that opens at one end onto a ring-shaped face round a coaxial island (the island's convex wall
+    # inside it): an O-ring face groove whose floor is that ring
+    from ..core.ops import _is_hole as _is_bore
+
+    cyl_r = {round(s_["radius"], 9) for s_ in segs if s_["kind"] == "cylinder"}
+    if through and len(cyl_r) == 1 and all(s_["kind"] == "cylinder" for s_ in segs):
+        R_ = next(iter(cyl_r))
+        for F in entry_faces:
+            if ft.type[F - 1] != "plane" or abs(abs(float(np.dot(ft.normal[F - 1], d))) - 1) > 1e-9:
+                continue
+            circ = [e for e in a.face_edges.row(F) if g.edge_table.type[e - 1] == "circle"
+                    and not g.edge_table.degenerated[e - 1]]
+            if len(circ) != 2 or len(a.face_edges.row(F)) != 2:
+                continue
+            rr = sorted(float(g.edge_table.radius[e - 1]) for e in circ)
+            if abs(rr[1] - R_) > 1e-6 * max(1.0, R_) or rr[0] >= rr[1]:
+                continue
+            isl = [b for b, _e in _neighbors(g, F) if ft.type[b - 1] == "cylinder" and not _is_bore(g, b)
+                   and _coaxial_face(g, b, d, o) and abs(float(ft.radius[b - 1]) - rr[0]) <= 1e-6 * max(1.0, rr[0])]
+            if not isl:
+                continue
+            t_floor = float(np.dot(ft.point[F - 1] - o, d))
+            t_mouth = tmax if abs(tmax - t_floor) >= abs(t_floor - tmin) else tmin
+            return Feature("groove", Selection(g, "face", sorted(member | {int(F)}), None),
+                           {"outer_radius": rr[1], "inner_radius": rr[0], "depth": abs(t_mouth - t_floor),
+                            "axis_dir": d, "axis_origin": o, "t_range": (tmin, tmax), "face_groove": True,
+                            "center": o + t_mouth * d, "island": isl})
+    # a ring-shaped floor round a coaxial island (the convex wall inside it is no hole wall): an O-ring face
+    # groove, not a hole - listed by grooves(), never as a hole running through
+    from ..core.ops import _is_hole
+
+    for s_ in segs:
+        if s_["kind"] != "annulus":
+            continue
+        isl = [b for b, _e in _neighbors(g, s_["faces"][0]) if b not in member and ft.type[b - 1] == "cylinder"
+               and not _is_hole(g, b) and _coaxial_face(g, b, d, o)
+               and abs(float(ft.radius[b - 1]) - s_["r_in"]) <= 1e-6 * max(1.0, s_["r_in"])]
+        walls = [x for x in segs if x["kind"] == "cylinder" and abs(x["radius"] - s_["r_out"]) <= 1e-6 * max(
+            1.0, x["radius"])]
+        if isl and walls and len([x for x in segs if x["kind"] == "cylinder"]) == len(walls):
+            t_floor = 0.5 * (s_["t0"] + s_["t1"])
+            t_mouth = tmax if abs(tmax - t_floor) >= abs(t_floor - tmin) else tmin
+            return Feature("groove", Selection(g, "face", sorted(member), None),
+                           {"outer_radius": s_["r_out"], "inner_radius": s_["r_in"], "depth": abs(t_mouth - t_floor),
+                            "axis_dir": d, "axis_origin": o, "t_range": (tmin, tmax), "face_groove": True,
+                            "center": o + t_mouth * d, "island": isl})
     # where the axis meets the faces the hole opens on, per open end (an inclined or curved entry): a
     # chamfer or countersink trimmed by such a face is sized there, as drawn, not by its widest point
     end_t: dict = {}
@@ -2134,9 +2294,11 @@ def _describe_hole(g, comp: list[int], d, o, tol, axis_group=None) -> Feature | 
         if s_["r_min"] < r_e < s_["r_max"]:
             s_["r_max"] = float(r_e)
             s_["slant"] = float((r_e - s_["r_min"]) / max(np.sin(np.radians(s_["half_angle"])), 1e-12))
+    # (a cross hole opening into a bore - a radial port into a gland bore - is no open end of it)
+    real_entry = {F for F in entry_faces if not _opens_into_bore(g, F)} or entry_faces
     for s_ in segs:
         s_["at_open_end"] = bool(set(s_["faces"]) & {f for f in comp if any(
-            b in entry_faces for b, _e in _neighbors(g, f))})
+            b in real_entry for b, _e in _neighbors(g, f))})
     # an edge break at the mouth (a convex round, or a cone that is small next to the bore it breaks)
     # does not move the mouth: the cylinder behind it is still at the open end (a counterbore with a
     # rounded or chamfered rim is a counterbore)
@@ -2269,6 +2431,13 @@ def _describe_hole(g, comp: list[int], d, o, tol, axis_group=None) -> Feature | 
     cs = None
     open_cones = [s_ for s_ in segs if s_["kind"] == "cone" and s_["open"] and s_["at_open_end"]
                   and not _edge_break(g, s_)]
+    for s_ in segs:  # a countersink in a counterbore's floor (a flat-head screw sunk in a counterbore)
+        if s_["kind"] != "cone" or not s_["open"] or s_["at_open_end"] or s_.get("tip") or _edge_break(g, s_):
+            continue
+        nbf = {x for f in s_["faces"] for x, _e in _neighbors(g, f)}
+        if any(x["kind"] == "annulus" and set(x["faces"]) & nbf
+               and abs(x["r_in"] - s_["r_max"]) <= 1e-6 * max(1.0, s_["r_max"]) for x in segs):
+            open_cones.append(s_)
     countersinks = []
     for e_ in ("min", "max"):
         here = [s_ for s_ in open_cones if end_of(s_) == e_]

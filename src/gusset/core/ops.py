@@ -973,15 +973,27 @@ def _remove_islands(geo: Geometry, ids: list[int], cache: dict | None = None):
     return new, history_from_algo(_ReShapeHistory(rs), geo, new)
 
 
-def defeature(geo: Geometry, faces: Selection, method: str = "auto") -> ImprintResult:
+def defeature(geo: Geometry, faces: Selection, method: str = "auto", keep_neighbours: bool = True) -> ImprintResult:
     """Remove the given faces and close the gap by extending their neighbours. Fillets, chamfers,
     holes, bosses, pockets and steps go; the request is refused - never half-done - if any face
     cannot be removed or the result is invalid.
 
     ``method="auto"`` removes *island* features (anything meeting the part only along complete
     inner loops of other faces: holes, counterbores, bosses, pockets) topologically in linear
-    time and hands the rest to OCC's ``BRepAlgoAPI_Defeaturing``; ``"occ"`` forces the latter."""
+    time and hands the rest to OCC's ``BRepAlgoAPI_Defeaturing``; ``"occ"`` forces the latter.
 
+    A hole filled here never lengthens another hole that ends in it: closing a bore by extending its
+    neighbours would run a riser that ended in a gallery on through the far wall. Such holes then end
+    at the filled bore's surface (``keep_neighbours=False``: as OCC has it, for callers that check)."""
+    res = _defeature_plain(geo, faces, method)
+    if keep_neighbours:
+        kept = _fill_keeping_neighbours(geo, [int(f) for f in faces.ids], res, method)
+        if kept is not None:
+            return kept
+    return res
+
+
+def _defeature_plain(geo: Geometry, faces: Selection, method: str = "auto") -> ImprintResult:
     ids = [int(f) for f in faces.ids]
     if not ids:
         raise OperationError("defeature: no faces given")
@@ -996,7 +1008,7 @@ def defeature(geo: Geometry, faces: Selection, method: str = "auto") -> ImprintR
                 rep = {"removed_faces": len(ids), "faces": f"{geo.n_faces} -> {mid.n_faces}",
                        "volume_change": float(mid.volume() - geo.volume()), "method": "topological"}
                 return ImprintResult(mid, maps0, {}, rep)
-            sub = defeature(mid, Selection(mid, "face", maps0["face"].forward(rest)[0].tolist(), None))
+            sub = _defeature_plain(mid, Selection(mid, "face", maps0["face"].forward(rest)[0].tolist(), None))
             maps = {k: maps0[k].compose(sub.maps[k]) for k in maps0}
             rep = dict(sub.report, removed_faces=len(ids), faces=f"{geo.n_faces} -> {sub.geometry.n_faces}",
                        volume_change=float(sub.geometry.volume() - geo.volume()),
@@ -1010,7 +1022,7 @@ def defeature(geo: Geometry, faces: Selection, method: str = "auto") -> ImprintR
                 rep = {"removed_faces": len(ids), "faces": f"{geo.n_faces} -> {mid.n_faces}",
                        "volume_change": float(mid.volume() - geo.volume()), "method": "topological"}
                 return ImprintResult(mid, maps0, {}, rep)
-            sub = defeature(mid, Selection(mid, "face", maps0["face"].forward(rest)[0].tolist(), None))
+            sub = _defeature_plain(mid, Selection(mid, "face", maps0["face"].forward(rest)[0].tolist(), None))
             maps = {k: maps0[k].compose(sub.maps[k]) for k in maps0}
             rep = dict(sub.report, removed_faces=len(ids), faces=f"{geo.n_faces} -> {sub.geometry.n_faces}",
                        volume_change=float(sub.geometry.volume() - geo.volume()),
@@ -2349,9 +2361,21 @@ def holes_opening_into(geo: Geometry, holes) -> list:
 def _check_crossing_bores(geo: Geometry, holes, step1) -> None:
     """Filling the old bores must leave every hole that opens into them as it was: OCC closes a filled
     bore by extending its neighbours, so a hole that ran into it would run on through the far wall."""
-    others = holes_opening_into(geo, holes)
+    changed = _extended_by_fill(geo, holes, step1)
+    if changed:
+        raise OperationError("resize_holes: " + "; ".join(
+            f"the {o.callout} at {fmt_pt(o.entry_point, geo.size)}" for o in changed[:3])
+            + " ends in a bore being resized - re-drilling it would leave that hole too long or not reaching "
+            "the new bore; resize those holes in separate steps that do not fill a bore another hole ends in, "
+            "or fill_holes (the holes ending in it then end at the filled surface) and cut new ones; nothing "
+            "was changed")
+
+
+def _extended_by_fill(geo: Geometry, holes, step1, others=None) -> list:
+    """Holes opening into ``holes`` that ``step1`` (a fill of them) made longer than their own drill."""
+    others = holes_opening_into(geo, holes) if others is None else others
     if not others:
-        return
+        return []
     from .features import _cyl_range
 
     fm = step1.maps["face"]
@@ -2387,12 +2411,77 @@ def _check_crossing_bores(geo: Geometry, holes, step1) -> None:
             if a_ < min(lo, hi) - tol - 1e-6 * abs(hi) or b_ > max(lo, hi) + tol + 1e-6 * abs(hi):
                 changed.append(o)
                 break
-    if changed:
-        raise OperationError("resize_holes: " + "; ".join(
-            f"the {o.callout} at {fmt_pt(o.entry_point, geo.size)}" for o in changed[:3])
-            + " runs into a bore being resized - filling that bore would extend it (through the far wall); "
-            "resize those holes in separate steps that do not fill a bore another hole opens into, or use "
-            "fill_holes and cut new ones; nothing was changed")
+    return changed
+
+
+def _fill_keeping_neighbours(geo: Geometry, ids: list[int], res: ImprintResult, method: str):
+    """``res`` filled whole holes in ``ids``; if that made a hole ending in one of them longer (OCC extends
+    the neighbours of a filled bore), fill only the bores' own void instead: the part plus
+    (fill of the bores and those holes) minus (fill of those holes alone) - exactly the bores' cavity,
+    whatever their shape. The rest of ``ids`` is then removed as usual. None: nothing to do."""
+    from OCP.BRepAlgoAPI import BRepAlgoAPI_Cut, BRepAlgoAPI_Fuse
+    from OCP.BRepCheck import BRepCheck_Analyzer
+    from OCP.ShapeUpgrade import ShapeUpgrade_UnifySameDomain
+
+    idset = set(ids)
+    ft, a = geo.face_table, geo.adjacency
+    if not any(ft.type[f - 1] == "cylinder" and any(ft.type[b - 1] == "cylinder" and b not in idset
+                                                   for b in a.pair_b[a.pairs_of(f)].tolist()) for f in ids):
+        return None  # no removed bore meets a kept one
+    holes = geo.features._all_holes()
+    whole = [h for h in holes if {int(f) for f in h.faces.ids} <= idset]
+    if not whole:
+        return None
+    others = [o for o in holes_opening_into(geo, whole) if not {int(f) for f in o.faces.ids} <= idset]
+    bad = _extended_by_fill(geo, whole, res, others)
+    if not bad:
+        return None
+    hole_f = sorted({int(f) for h in whole for f in h.faces.ids})
+    keep_f = sorted({int(f) for o in bad for f in o.faces.ids})
+    both = _defeature_plain(geo, Selection(geo, "face", sorted(set(hole_f) | set(keep_f)), None), method)
+    alone = _defeature_plain(geo, Selection(geo, "face", keep_f, None), method)
+    if _extended_by_fill(geo, bad, alone):
+        raise OperationError("filling " + "; ".join(f"the {h.callout}" for h in whole[:3]) + " would lengthen "
+                             "holes that end in it, and they end in further holes - fill them together; nothing "
+                             "was changed")
+    cut = BRepAlgoAPI_Cut(both.geometry.shape, alone.geometry.shape)
+    if not cut.IsDone():
+        raise OperationError("filling a bore that other holes end in: the cavity could not be built; "
+                             "nothing was changed")
+    fu = BRepAlgoAPI_Fuse(geo.shape, cut.Shape())
+    if not fu.IsDone():
+        raise OperationError("filling a bore that other holes end in: the cavity could not be fused; "
+                             "nothing was changed")
+    fused = Geometry(fu.Shape(), name=geo.name, length_unit=geo.length_unit)
+    usd = ShapeUpgrade_UnifySameDomain(fu.Shape(), True, True, False)
+    usd.Build()
+    new = Geometry(usd.Shape(), name=geo.name, length_unit=geo.length_unit)
+    v0, v1, vb = geo.volume(), new.volume(), both.geometry.volume()
+    tol = 1e-6 * max(abs(vb), 1e-300)
+    if not BRepCheck_Analyzer(new.shape).IsValid() or new.n_solids != geo.n_solids \
+            or not v0 - tol <= v1 <= vb + tol:
+        raise OperationError("filling a bore that other holes end in gave an invalid result; nothing was changed")
+    m1 = history_from_algo(fu, geo, fused)
+    m2 = history_from_algo(usd.History(), fused, new)
+    maps = {k: m1[k].compose(m2[k]) for k in m1}
+    fm = maps["face"]
+    for f in hole_f:  # the filled bores' faces are gone, whatever touched them
+        fm.modified.pop(f, None)
+        fm.generated.pop(f, None)
+        fm.deleted.add(f)
+    rep = {"removed_faces": len(ids), "faces": f"{geo.n_faces} -> {new.n_faces}", "volume_change": float(v1 - v0),
+           "method": "cavity fill", "notes": [f"{len(bad)} hole(s) ending in the filled bore(s) now end at its "
+                                              "surface (not run on through the far wall)"]}
+    rest = sorted(idset - set(hole_f))
+    rest_new = sorted({int(j) for f in rest for j in fm.forward([f])[0]})
+    if not rest_new:
+        return ImprintResult(new, maps, {}, rep)
+    sub_ = _defeature_plain(new, Selection(new, "face", rest_new, None), method)
+    maps = {k: maps[k].compose(sub_.maps[k]) for k in maps}
+    rep.update(faces=f"{geo.n_faces} -> {sub_.geometry.n_faces}",
+               volume_change=float(sub_.geometry.volume() - v0),
+               method=_join_methods("cavity fill", sub_.report.get("method", "occ")))
+    return ImprintResult(sub_.geometry, maps, {}, rep)
 
 
 def _bore_hosts(geo: Geometry, h, seat: list[int]) -> list[int]:
@@ -2429,7 +2518,7 @@ def resize_holes(geo: Geometry, holes, diameter: float, keep_seats: bool = True)
         notes.append("counterbores / countersinks filled down to the bore (keep_seats=False)")
     all_faces = sorted({int(f) for h in holes for f in h.faces.ids if int(f) not in seats[id(h)]})
     try:
-        step1 = defeature(geo, Selection(geo, "face", all_faces, None))
+        step1 = defeature(geo, Selection(geo, "face", all_faces, None), keep_neighbours=False)
     except OccTimeout as exc:
         why = str(exc).split(";")[0]
         raise OccTimeout(f"resize_holes: filling the {len(holes)} old bores took OCC too long ({why}) - resize "
@@ -2439,7 +2528,7 @@ def resize_holes(geo: Geometry, holes, diameter: float, keep_seats: bool = True)
     _check_crossing_bores(geo, holes, step1)
     specs = [(h, _bore_spec(h, r, notes)) for h in holes]
     for h, sp in specs:
-        c = _csk_spec(h, r)
+        c = _csk_spec(h, r) if keep_seats else None  # (keep_seats=False: the countersink is filled, not re-cut)
         if c is not None:
             sp["csk"] = c
     hosts = {id(h): step1.maps["face"].forward(

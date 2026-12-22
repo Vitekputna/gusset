@@ -637,7 +637,7 @@ def unpack_rows(packed: str, X=None) -> list:
     if X is None or not rows:
         return rows
     pts = np.asarray(X([r[1:4] for r in rows]), float).reshape(-1, 3)
-    return [[r[0], *map(float, p), r[4]] for r, p in zip(rows, pts, strict=True)]
+    return [[r[0], *map(float, p), *r[4:]] for r, p in zip(rows, pts, strict=True)]
 
 
 MESH_READY_OCC_BUDGET = 240.0  # s of timed-out OCC calls one make_mesh_ready may spend before giving up
@@ -844,6 +844,79 @@ def _check_was_left(geo: Geometry, remove: list, was_left) -> None:
                       f"(the revision took them below the limit): {'; '.join(hits[:4])} - check", stacklevel=4)
 
 
+def _rows(rows) -> list:
+    """Recorded rows as [x, y, z, size, radius]: a leading kind (packed script rows) dropped."""
+    return [list(r[1:]) if r and isinstance(r[0], str) else list(r) for r in rows]
+
+
+def _check_recorded_holes(geo: Geometry, op_name: str, found: list, was_at, verb: str) -> bool:
+    """A recorded hole operation defined by a query (``holes(diameter="8.5 mm")``), replayed: the holes
+    it takes now against those it took (``was_at``: [x, y, z, size, radius] per hole). A recorded hole
+    the query no longer takes (now Ø9), one that is gone, or one it now takes that the recorded run did
+    not have (a new port) is said - a revision change to check. Returns whether anything was said."""
+    from .features import match_feature
+
+    def key(h):
+        return frozenset(int(f) for f in h.faces.ids)
+
+    taken = {key(h) for h in found}
+    seen, outside, gone = set(), [], []
+    for row in _rows(was_at):
+        q = np.asarray(row[:3], float)
+        f, _info = match_feature(geo, "holes", {}, q, row[3] if len(row) > 3 else None,
+                                 recorded_radius=row[4] if len(row) > 4 else None)
+        if f is None:
+            gone.append(fmt_pt(q, geo.size))
+        elif key(f) in taken:
+            seen.add(key(f))
+        else:
+            outside.append(f"{f.callout} at {fmt_pt(f.entry_point, geo.size)}")
+    extra = [h for h in found if key(h) not in seen]
+    msgs = []
+    if outside:
+        msgs.append(f"{len(outside)} hole(s) it {verb} in the recorded run are not taken by its query any more "
+                    f"and stay as they are ({'; '.join(outside[:3])})")
+    if gone:
+        msgs.append(f"{len(gone)} hole(s) it {verb} are gone (at {'; '.join(gone[:3])})")
+    if extra:
+        msgs.append(f"it now also takes {len(extra)} hole(s) the recorded run did not have (" + "; ".join(
+            f"{h.callout} at {fmt_pt(h.entry_point, geo.size)}" for h in extra[:3]) + ")")
+    if msgs:
+        revision_warn(f"{op_name}: " + "; ".join(msgs) + f" - check (recorded {len(_rows(was_at))} hole(s), "
+                      f"now {len(found)})", stacklevel=4)
+    return bool(msgs)
+
+
+def _check_was_removed(geo: Geometry, remove: list, was_removed, was_left=None) -> None:
+    """Features ``make_mesh_ready`` removes now that the recorded run did not remove (a port added by the
+    revision, small enough for the rules): said, as a revision change to check."""
+    tol = 1e-6 * max(geo.size, 1.0)
+    rec: dict = {}
+    for w in list(was_removed) + list(was_left or []):
+        p = w[1:4] if len(w) > 4 else w[1]
+        rec.setdefault(w[0], []).append([*map(float, p), max(float(w[-1]), tol)])
+    rec = {k: np.asarray(v, float) for k, v in rec.items()}
+    ft_ = geo.face_table
+    new = []
+    for kind, ft in remove:
+        arr = rec.get(kind)
+        loc = np.asarray(ft.location, float)
+        if arr is not None:
+            ids = np.asarray(ft.faces.ids, np.int64) - 1
+            bb = ft_.bbox[ids] if len(ids) else np.zeros((0, 6))
+            sz = float(_feature_size(ft))
+            lo = (bb[:, :3].min(axis=0) if len(bb) else loc) - sz - tol
+            hi = (bb[:, 3:].max(axis=0) if len(bb) else loc) + sz + tol
+            near = np.linalg.norm(arr[:, :3] - loc, axis=1) <= np.maximum(arr[:, 3], sz) + tol
+            inside = np.all((arr[:, :3] >= lo) & (arr[:, :3] <= hi), axis=1)
+            if np.any(near | inside):
+                continue
+        new.append(f"{ft.callout} at {fmt_pt(loc, geo.size)}")
+    if new:
+        revision_warn(f"make_mesh_ready: removes {len(new)} feature(s) the recorded run did not have: "
+                      f"{'; '.join(new[:4])} - check", stacklevel=4)
+
+
 def _connected_groups(geo: Geometry, grp: list) -> list[list]:
     """Split planned features into groups whose faces touch (one blend network each)."""
     a = geo.adjacency
@@ -905,6 +978,37 @@ def _remove_in_groups(geo: Geometry, todo: list, refused: list):
         return _remove_queue(geo, queue, refused, saved, _time)
     finally:
         _ops.OCC_TIMEOUT, _ops.OCC_TIME_MAX = saved
+
+
+def _remove_with_retry(geo: Geometry, todo: list, refused: list):
+    """:func:`_remove_in_groups`, then one more try for what it refused, on the part without the rest (a
+    feature OCC could not remove next to a fillet often goes once the fillet is gone)."""
+    res, done = _remove_in_groups(geo, todo, refused)
+    if not refused or res is None:
+        return res, done
+    fm = res.maps["face"]
+    again, back = [], {}
+    for k, ft, why in refused:
+        ids = fm.forward(ft.faces.ids)[0]
+        if len(ids):
+            ft2 = _Feature_on(res.geometry, ft, ids)
+            again.append((k, ft2))
+            back[id(ft2)] = (k, ft, why)
+    if not again:
+        return res, done
+    ref2: list = []
+    res2, done2 = _remove_in_groups(res.geometry, again, ref2)
+    if res2 is None or not done2:
+        return res, done
+    maps = {k_: res.maps[k_].compose(res2.maps[k_]) for k_ in res.maps}
+    rep = dict(res2.report, faces=f"{geo.n_faces} -> {res2.geometry.n_faces}",
+               volume_change=float(res2.geometry.volume() - geo.volume()),
+               method=" + ".join(dict.fromkeys([res.report.get("method", "occ"), res2.report.get("method", "occ")])))
+    gone = {id(ft2) for _k, ft2 in done2}
+    refused[:] = [back[id(ft2)] for _k, ft2 in again if id(ft2) not in gone] + [
+        r for r in refused if not any(r is back[id(f2)] for _k, f2 in again)]
+    done = done + [back[id(ft2)][:2] for _k, ft2 in done2 if id(ft2) in back]
+    return _ops.ImprintResult(res2.geometry, maps, {}, rep), done
 
 
 def _Feature_on(g: Geometry, ft, ids):
@@ -1535,6 +1639,10 @@ class Model:
         if not len(faces):
             return self._nothing("defeature", {"faces": faces.to_code()}, log, faces.to_code(), dry_run)
         res = _defeature_with_redrill(self.geometry, faces)
+        if res.report.get("notes") and not dry_run:
+            import warnings
+
+            warnings.warn(f"defeature: {'; '.join(res.report['notes'])}", stacklevel=3)
         return self._commit(res, "defeature", {"faces": faces.to_code()}, log, on_patch=on_patch, dry_run=dry_run)
 
     def _holes_of(self, holes) -> list:
@@ -1555,13 +1663,13 @@ class Model:
         return found, sel
 
     def _nothing(self, op_name: str, params: dict, log: dict, what: str, dry_run: bool,
-                 created: tuple = ()) -> OpResult:
+                 created: tuple = (), quiet: bool = False) -> OpResult:
         """A rule that matched nothing on this part (revision) is a recorded no-op, not an error: the
         same recipe may match on the next revision. Warned, so a typo in a rule is noticed."""
         import warnings
 
         geo = self._require_geometry()
-        if not getattr(self, "_replay_gone", False):  # a replay already said the recorded feature is gone
+        if not quiet and not getattr(self, "_replay_gone", False):  # (a replay already said it)
             warnings.warn(f"{op_name}: {what} matched nothing - nothing changed", stacklevel=3)
         maps = {k: _HM_identity(k, geo.count(k)) for k in ("solid", "face", "edge", "vertex")}
         g2 = Geometry(geo.shape, name=geo.name, length_unit=geo.length_unit)
@@ -1610,27 +1718,36 @@ class Model:
         return Selection(self.geometry, "face", sorted({int(f) for h in got for f in h.faces.ids}), None)
 
     @_timed
-    def fill_holes(self, holes, *, on_patch: str = "warn", dry_run: bool = False) -> OpResult:
-        """Remove holes (bore, counterbore, countersink, bottom) and fill them with material.
-        ``on_patch`` / ``dry_run`` as for :meth:`defeature`."""
+    def fill_holes(self, holes, *, on_patch: str = "warn", dry_run: bool = False, was_at=None) -> OpResult:
+        """Remove holes (bore, counterbore, countersink, bottom) and fill them with material. A hole that
+        ends in a filled bore keeps its length (it then ends at the filled bore's surface).
+        ``on_patch`` / ``dry_run`` as for :meth:`defeature`; ``was_at`` (replays and generated scripts):
+        the holes the recorded run filled, so a query that takes other holes now is said."""
         found, sel = self._holes_of(holes)
         log = {"op": "fill_holes", "holes": self._ref(sel), "anchors": self._anchors(found)}
+        said = was_at is not None and _check_recorded_holes(self.geometry, "fill_holes", found, was_at, "filled")
         if not found:
-            return self._nothing("fill_holes", {"holes": sel.to_code()}, log, sel.to_code(), dry_run)
+            return self._nothing("fill_holes", {"holes": sel.to_code()}, log, sel.to_code(), dry_run, quiet=said)
         faces = Selection(self.geometry, "face", sorted({int(f) for h in found for f in h.faces.ids}), None)
         res = _ops.defeature(self.geometry, faces)
         res.report["holes"] = len(found)
+        if res.report.get("notes") and not dry_run:
+            import warnings
+
+            warnings.warn(f"fill_holes: {'; '.join(res.report['notes'])}", stacklevel=3)
         return self._commit(res, "fill_holes", {"holes": sel.to_code()}, log, on_patch=on_patch, dry_run=dry_run)
 
     @_timed
     def resize_holes(self, holes, diameter, *, keep_seats: bool = True, on_patch: str = "warn",
-                     dry_run: bool = False) -> OpResult:
+                     dry_run: bool = False, was_at=None) -> OpResult:
         """Re-drill holes to ``diameter`` on the same axes (through stays through, blind keeps bore
         depth and bottom shape); a counterbore or countersink stays (only the bore changes) unless the
         new bore is as wide - then it goes, with a warning. ``keep_seats=False`` fills the seats too
         (a plain bore end to end). Returns ``OpResult`` with ``.holes`` (new faces). Works with any
-        face selection touching the holes, e.g. ``geo.face_at(p).similar()``."""
+        face selection touching the holes, e.g. ``geo.face_at(p).similar()``. ``was_at`` as for
+        :meth:`fill_holes`."""
         found, sel = self._holes_of(holes)
+        said = was_at is not None and _check_recorded_holes(self.geometry, "resize_holes", found, was_at, "resized")
         dia = float(self.units.to_model(diameter, "length"))
         if not dia > 0:
             raise ValueError(f"resize_holes: diameter must be > 0, got {diameter!r} (to remove holes use fill_holes)")
@@ -1640,7 +1757,7 @@ class Model:
             log["keep_seats"] = False
             args["keep_seats"] = False
         if not found:
-            return self._nothing("resize_holes", args, log, sel.to_code(), dry_run)
+            return self._nothing("resize_holes", args, log, sel.to_code(), dry_run, quiet=said)
         res = _ops.resize_holes(self.geometry, found, dia, keep_seats=keep_seats)
         if res.report.get("notes") and not dry_run:  # what went with the old holes is said, not silent
             import warnings
@@ -1676,7 +1793,7 @@ class Model:
     def make_mesh_ready(self, size, *, fillets="auto", chamfers="auto", holes="auto", slots="auto",
                         steps="auto", keep: EntitySet | None = None, on_patch: str = "keep",
                         dry_run: bool = False, was_kept=None, allow_lost: bool = False,
-                        was_left=None) -> OpResult:
+                        was_left=None, was_removed=None) -> OpResult:
         """Defeature the part for a target element ``size`` in one recorded, replayable step.
 
         Each rule is ``"auto"`` (default limit for this size), a length (``holes="5 mm"``: fill holes
@@ -1739,6 +1856,8 @@ class Model:
             _check_was_kept(geo, pl.remove, was_kept, allow_lost)
         if was_left:
             _check_was_left(geo, pl.remove, was_left)
+        if was_removed is not None:
+            _check_was_removed(geo, pl.remove, was_removed, was_left)
         # features the rules leave in place because of their size: a revision that takes one below the
         # limit removes it - a replay says so (was_left), not only the rule (the smallest first)
         with warnings.catch_warnings():
@@ -1762,7 +1881,7 @@ class Model:
             r0, done, refused = hit[2], list(hit[3]), list(hit[4])
             res = None if r0 is None else _ops.ImprintResult(r0[0], r0[1], dict(r0[2]), dict(r0[3]))
         else:
-            res, done = (_remove_in_groups(geo, todo, refused) if todo else (None, []))
+            res, done = (_remove_with_retry(geo, todo, refused) if todo else (None, []))
             self._mmr_cache = (key, geo, None if res is None else (res.geometry, res.maps, dict(res.created),
                                                                     dict(res.report)), list(done), list(refused))
         if not dry_run:
@@ -1809,6 +1928,9 @@ class Model:
             notes.append(f"{len(voids_left)} sealed internal void(s) left inside the part (" + ", ".join(
                 f"Ø~{D:.3g}, {V:.4g}" for D, V in voids_left[:3]) + "): the holes into them were filled - "
                 "they are meshed as cavities")
+        if refused:
+            notes.append(f"{len(refused)} feature(s) could not be removed and stay in the part (" + "; ".join(
+                f"{ft.callout}" for _k, ft, _r in refused[:3]) + ") - see report['refused']")
         if conc:
             notes.append(f"{len(conc)} concave fillet(s) removed ({', '.join(sorted(set(conc))[:3])}): stresses at "
                          "those sharp corners are singular - keep them (fillets=<smaller radius>) for stress results")
@@ -1820,8 +1942,11 @@ class Model:
         kept_by = sorted({nm for _k, _ft, r in pl.kept for nm in re.findall(r"patch '([^']+)'", r)})
         kept_at = [[k, *[round(float(c), 9) for c in ft.location], round(float(_feature_size(ft)), 9)]
                    for k, ft, _r in pl.kept]
+        removed_at = [[k, *[round(float(c), 9) for c in ft.location], round(float(_feature_size(ft)), 9)]
+                      for k, ft in todo][:LEFT_MAX]
         log = {"op": "make_mesh_ready", "size": h, "policy": policy, "keep": self._ref(keep),
-               "patch_policy": on_patch, "kept_by": kept_by, "kept_at": kept_at, "left_at": left_at}
+               "patch_policy": on_patch, "kept_by": kept_by, "kept_at": kept_at, "left_at": left_at,
+               "removed_at": removed_at}
         if same and not dry_run:
             res.geometry = Geometry(geo.shape, name=geo.name, length_unit=geo.length_unit)
         return self._commit(res, "make_mesh_ready", {"size": h, **policy}, log,
@@ -2137,11 +2262,18 @@ class Model:
                     if all(len(a_) > 4 and a_[4] is not None for a_ in op["anchors"]):
                         kw += ", diameters=[" + ", ".join(f"{2 * a_[4]:.10g}" for a_ in op["anchors"]) + "]"
                     holes = f"geo.features.holes_at(X([{pts}]){kw})"
+                wa = ""
+                if not picked and op.get("anchors"):  # a query: the holes it took, so other holes now are said
+                    out.append(f"# the {len(op['anchors'])} holes the recorded run took (x, y, z, size, radius), "
+                               "packed")
+                    out.append(f"took{k} = gs.unpack_rows({_pack_rows([['hole', *a_] for a_ in op['anchors']])!r}, X)")
+                    wa = f", was_at=took{k}"
                 if kind == "fill_holes":
-                    call = f"m.fill_holes({holes}, on_patch={op.get('on_patch', 'warn')!r})"
+                    call = f"m.fill_holes({holes}, on_patch={op.get('on_patch', 'warn')!r}{wa})"
                 else:
                     ks = "" if op.get("keep_seats", True) else ", keep_seats=False"
-                    call = f"m.resize_holes({holes}, {op['diameter']!r}{ks}, on_patch={op.get('on_patch', 'warn')!r})"
+                    call = (f"m.resize_holes({holes}, {op['diameter']!r}{ks}, "
+                            f"on_patch={op.get('on_patch', 'warn')!r}{wa})")
             elif kind == "make_mesh_ready":
                 pol = ", ".join(f"{k_}={v!r}" for k_, v in op["policy"].items())
                 keep = ""
@@ -2162,6 +2294,10 @@ class Model:
                     out.append(f"# the {len(op['left_at'])} features its size rule left (kind, x, y, z, size), packed")
                     out.append(f"left{k} = gs.unpack_rows({_pack_rows(op['left_at'])!r}, X)")
                     wk += f", was_left=left{k}"
+                if "removed_at" in op:  # what it removed: a feature it removes now that was not there is said
+                    out.append(f"# the {len(op['removed_at'])} features it removed (kind, x, y, z, size), packed")
+                    out.append(f"removed{k} = gs.unpack_rows({_pack_rows(op['removed_at'])!r}, X)")
+                    wk += f", was_removed=removed{k}"
                 call = (f"m.make_mesh_ready({op['size']!r}, {pol}{keep}, on_patch={op.get('patch_policy', 'keep')!r}"
                         f"{wk})")
                 if op.get("kept_by") and op.get("patch_policy", "keep") == "keep":  # as the replay refuses
@@ -2171,8 +2307,13 @@ class Model:
                 call = (f"m.imprint_washers({sel(op['holes'])}, outer_radius={op['outer_radius']!r}, "
                         f"ratio={op['ratio']!r}{on})")
             elif kind == "imprint_pad":
-                call = (f"m.imprint_pad({sel(op['face'])}, {op['center']!r}, size={op['size']!r}, "
-                        f"radius={op['radius']!r}, x_dir={op['x_dir']!r}, normal={op['normal']!r})")
+                c_ = ", ".join(f"{float(c):.10g}" for c in op["center"])  # recorded coordinates: through X
+
+                def dir_(v):
+                    return "None" if v is None else "X.dir((" + ", ".join(f"{float(c):.10g}" for c in v) + "))"
+
+                call = (f"m.imprint_pad({sel(op['face'])}, X(({c_})), size={op['size']!r}, "
+                        f"radius={op['radius']!r}, x_dir={dir_(op['x_dir'])}, normal={dir_(op.get('normal'))})")
             elif kind == "glue":
                 call = f"m.glue(tolerance={op['tolerance']!r})"
             elif kind == "heal":
@@ -2584,11 +2725,14 @@ class Model:
                     self.defeature(sel, on_patch=op.get("on_patch", "warn"))
                 elif op["op"] in ("fill_holes", "resize_holes"):
                     sel = self._replay_holes(op, resolve(op["holes"], k, skip_gone=True), Ctx(k).xf_point)
+                    rec_ = op["holes"].get("recipe")
+                    wa = ([[*Ctx(k).xf_point(a_[:3]), *a_[3:]] for a_ in op["anchors"]]
+                          if rec_ is not None and rec_[0] != "ids" and "anchors" in op else None)
                     if op["op"] == "fill_holes":
-                        self.fill_holes(sel, on_patch=op.get("on_patch", "warn"))
+                        self.fill_holes(sel, on_patch=op.get("on_patch", "warn"), was_at=wa)
                     else:
                         self.resize_holes(sel, op["diameter"], keep_seats=op.get("keep_seats", True),
-                                          on_patch=op.get("on_patch", "warn"))
+                                          on_patch=op.get("on_patch", "warn"), was_at=wa)
                 elif op["op"] == "make_mesh_ready":
                     if op.get("patch_policy", "keep") == "keep" and not allow_lost:
                         kept_by = op.get("kept_by")  # None: recorded before this was kept - assume all
@@ -2618,8 +2762,11 @@ class Model:
                         revision_warn(f"replace_geometry: operation #{k + 1}: {kmsg}", lost=kv == "lost", stacklevel=3)
                     wk = [[w[0], *Ctx(k).xf_point(w[1:4]), w[4]] for w in op.get("kept_at") or []]
                     wl = [[w[0], *Ctx(k).xf_point(w[1:4]), w[4]] for w in op.get("left_at") or []]
+                    wr = (None if "removed_at" not in op else
+                          [[w[0], *Ctx(k).xf_point(w[1:4]), w[4]] for w in op["removed_at"]])
                     self.make_mesh_ready(op["size"], keep=keep_, on_patch=op.get("patch_policy", "keep"),
-                                         was_kept=wk, allow_lost=allow_lost, was_left=wl, **op["policy"])
+                                         was_kept=wk, allow_lost=allow_lost, was_left=wl, was_removed=wr,
+                                         **op["policy"])
                 else:
                     raise RevisionError(f"don't know how to replay {op['op']!r}")
             except Exception as exc:

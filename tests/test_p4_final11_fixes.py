@@ -86,7 +86,7 @@ def test_removing_edge_breaks_never_drills_through_the_far_wall(tmp_path, part, 
 def test_resizing_a_bore_another_hole_ends_in_is_refused_not_drilled_through():
     m = gs.Model("x")
     m.import_cad(_tip_into_bore())
-    with pytest.raises(ops.OperationError, match="runs into a bore being resized"):
+    with pytest.raises(ops.OperationError, match="ends in a bore being resized"):
         m.resize_holes(m.features.holes(diameter="12 mm"), "10 mm")
 
 

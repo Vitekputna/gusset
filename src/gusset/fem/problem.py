@@ -222,6 +222,27 @@ class FEData:
     springs: list[tuple[int, int, int, tuple]] = field(default_factory=list)  # (first eid, nid a, nid b, k)
 
 
+def _on_one_line(on, ref) -> bool:
+    """Edges of a shell model that all lie on one straight line through the reference point."""
+    if not isinstance(on, Selection) or on.kind != "edge" or not len(on):
+        return False
+    g = on.geometry
+    et = g.edge_table
+    if any(et.type[int(e) - 1] != "line" for e in on.ids):
+        return False
+    from ..core.features import _edge_points
+
+    pts = np.vstack([_edge_points(g, int(e), 2) for e in on.ids])
+    d = pts[-1] - pts[0]
+    if np.linalg.norm(d) == 0:
+        return False
+    d = d / np.linalg.norm(d)
+    tol = 1e-6 * max(g.size, 1.0)
+    allp = np.vstack([pts, np.asarray(ref.xyz, float)[None, :]])
+    v = allp - pts[0]
+    return bool(np.all(np.linalg.norm(v - np.outer(v @ d, d), axis=1) <= tol))
+
+
 class Problem:
     def __init__(self, model):
         self.model = model
@@ -684,7 +705,23 @@ class Problem:
                 notes.append(f"coupling {c.name!r}: area weighting kept on the {on.kind}s only")
             if len(on.parts) == 1:
                 on = on.parts[0]
-            out.couplings[c.name] = Coupling(c.name, c.kind, refs[c.ref.name], on, c.dofs, weighting)
+            dofs = c.dofs
+            if c.kind == "distributing" and set(dofs) & set("456") and _on_one_line(on, refs[c.ref.name]):
+                # a plate's end face becomes one straight edge: an averaging coupling cannot carry moments about
+                # it (its nodes lie on a line); forces at a point on that line need none
+                moments = any(ld.kind == "moment" and ld.target is c.ref for st in self.steps.values()
+                              for ld in st.loads)
+                turning = any(pm.at is c.ref and pm.inertia is not None and np.any(np.asarray(pm.inertia, float))
+                              for pm in self.masses.values())
+                if moments or turning:
+                    what = "the moment it is loaded with" if moments else "the rotary inertia of its point mass"
+                    raise ProblemError(f"coupling {c.name!r}: its solid faces become one straight shell edge, and a "
+                                       f"distributing coupling on a line cannot carry {what}; use a rigid coupling "
+                                       "there, or couple more of the plate")
+                dofs = "".join(x for x in dofs if x in "123")
+                notes.append(f"coupling {c.name!r}: on one straight shell edge - translations only (an averaging "
+                             "coupling on a line carries no moment about it; the reference lies on the line)")
+            out.couplings[c.name] = Coupling(c.name, c.kind, refs[c.ref.name], on, dofs, weighting)
         for pm in self.masses.values():
             out.masses[pm.name] = PointMass(pm.name, refs[pm.at.name], pm.mass, pm.inertia)
         if chunky_masses:
@@ -780,7 +817,9 @@ class Problem:
                 elif ld.kind == "force":
                     mp = conv(ld.target, what)
                     if not len(mp.faces):
-                        raise ProblemError(f"{what}: acts on faces that become shell edges; put it on a coupling")
+                        raise ProblemError(f"{what}: acts on solid faces that become shell edges (a plate's end "
+                                           "face); put a coupling on those faces (p.distributing_coupling(name, "
+                                           "point, faces)) and load that")
                     loads.append(Load("force", mp.faces, ld.value, ld.name))
                 else:
                     raise ProblemError(f"{what}: {ld.kind} loads do not convert")

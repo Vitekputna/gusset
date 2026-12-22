@@ -136,6 +136,8 @@ class EntitySet:
 
     __ror__ = __or__
     __rand__ = __and__
+    __add__ = __or__  # (a + b reads as "these and those": the union, as | does)
+    __radd__ = __or__
 
     def issubset(self, other) -> bool:
         o = self._check(other)

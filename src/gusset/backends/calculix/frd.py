@@ -55,7 +55,7 @@ def parse_dat(path) -> list[dict]:
     tables, cur, step = [], None, 0
     if path is None or not Path(path).exists():
         return tables
-    for ln in open(path, errors="replace"):
+    for ln in Path(path).read_text(errors="replace").splitlines():
         s = ln.strip()
         if s.startswith("S T E P"):
             step = int(s.replace(" ", "")[4:] or 0)

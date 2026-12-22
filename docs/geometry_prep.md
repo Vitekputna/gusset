@@ -20,17 +20,21 @@ m.features.mesh_blockers("4 mm")            # what a 4 mm mesh cannot resolve
 
 Finders: `holes(diameter=, through=, max_depth=, counterbore=)`, `slots(width=)`, `notches()`,
 `fillets(max_radius=, concave=)`, `chamfers(max_width=)`, `steps(max_height)`, `slivers(max_width)`,
-`short_edges(max_length)`, `small_faces(max_area)`. Ranges are `(min, max)`. Each result is a
-replayable selection (`.faces`, `.nearest(point)`, `.table()`, `.show()`). `len(holes)` counts hole
-segments (a cross hole splits a drill in two); `holes.drillings` groups them like the chart.
+`short_edges(max_length)`, `small_faces(max_area)`, `grooves(max_depth=)` (face grooves: an O-ring
+gland cut into a face around a port), `tapered_bores()` (conical bores, under 30° half angle - not
+holes). Ranges are `(min, max)`. Each result is a replayable selection (`.faces`, `.nearest(point)`,
+`.table()`, `.show()`). `len(holes)` counts hole segments (a cross hole splits a drill in two);
+`holes.drillings` groups them like the chart. An unfiltered hole table ends with what it does not
+list. One face by position: `m.geometry.face_at((x, y, z))`. Selections combine as sets: `a + b` or
+`a | b` (union), `a & b`, `a - b`.
 
 Callouts read like the drawing: depths are from the entry plane (where the axis meets a curved entry
 face), a drilled depth to the shoulder of the drill point or to a flat/filleted floor, counterbores
 and their steps from the same plane (`Ø8 x 25 DEEP, 118° drill point, CBORE Ø20 x 5 DEEP, CBORE Ø12 x
 15 DEEP`, the same at both ends `... both ends`), grooves sized (`groove Ø12 x 2 wide`), edge breaks
 per end (`C0.5 entry`; another angle than 45° as `0.5 x 32°`) - also on radial and cross-drilled holes,
-sized where the axis enters an inclined or curved face. A drilling in pieces (across a bore) reads as
-one drill. `max_depth=` filters on the depth the chart prints. `make_mesh_ready(size, dry_run=True)`
+sized where the axis enters an inclined or curved face. A drilling in pieces (across a bore or a
+radial port) reads as one drill; a countersink in a counterbore floor is in the callout. `max_depth=` filters on the depth the chart prints. `make_mesh_ready(size, dry_run=True)`
 previews; the real run that follows with the same rules reuses its work.
 
 ## Make it mesh-ready in one step
@@ -47,7 +51,9 @@ m.mesh_geometry("4 mm", order=2, merge="auto") # slivers / short edges absorbed 
 ```
 
 Rules are overridable: `holes="6 mm"` (fill everything below Ø6), `fillets=None` (keep all fillets),
-`keep=<selection>`. Features touching a patch stay unless `on_patch="drop"`.
+`keep=<selection>`. Features touching a patch stay unless `on_patch="drop"`. A feature that cannot be
+removed in the first pass (a slot whose floor fillet went first) is tried once more on the result;
+what still stays is in `report["refused"]` and in the warning.
 
 Single operations, all with `on_patch="warn"|"refuse"|"drop"` and `dry_run=`:
 
@@ -61,13 +67,17 @@ m.defeature(m.features.slots(width="5 mm"))
 Holes, bosses, pockets and slots, straight fillets between planes and new bores are edited
 topologically (linear time, volume-checked); anything else goes to OpenCASCADE on a reduced part.
 A 1000-hole plate fills in 0.1 s and resizes in 1 s.
+Filling a bore that other holes end in (a gallery with risers) fills the bore only: the risers then
+end at its wall, they are not run on through the far side (`report["method"] == "cavity fill"`).
+`fill_seats()` fills counterbores and countersinks; `resize_holes(..., keep_seats=False)` fills them
+too.
 
 ## Plate parts → shells
 
 ```python
 mid = m.midsurface()
 print(mid)              # faces, thicknesses (offsets), pairs, shell mass vs solid per body
-print(mid.report["checks"])         # lost area / false holes: empty when the shell is complete
+print(mid.report["checks"])         # lost area / false holes / open corners: empty when the shell is complete
 shell = problem.to_shells(mid, chunky_masses=True)   # sections, supports, couplings, loads, steps
 print("\n".join(shell.conversion))  # what went where
 mid.model.mesh_geometry("4 mm", order=2, dim=2)
@@ -83,8 +93,15 @@ What the midsurface does with real parts:
   gives one shell section per (thickness, offset); `step_reference="largest"` puts the plane on the
   biggest part instead of the thinnest. MYSTRAN cannot do shell offsets (refused).
 - **Bosses, standoffs, blocks** thicker than a quarter of their extent are left out and listed
-  (`mid.report["excluded_chunky"]`); `to_shells(mid, chunky_masses=True)` puts each back as a point mass
-  on the holes/edges it sat on. They add mass, not stiffness. `keep_chunky=True` keeps them as faces.
+  (`mid.report["excluded_chunky"]`, `kind` "chunky"); so are solid lumps no plate stands for (posts,
+  blocks: `kind` "lump"). `to_shells(mid, chunky_masses=True)` puts each back as a point mass on the
+  holes/edges/face it sat on. They add mass, not stiffness. `keep_chunky=True` keeps the chunky ones
+  as faces.
+- **Ribs, webs, fins**: a rib is one plate from end to end, also where other ribs cross it; a rib's top
+  is not paired with the plate under it, and fins are not paired across the air between them.
+- **Corners**: walls meet where their mid planes meet, also when the outer corner is rounded and the
+  inner one sharp (or made sharp by `make_mesh_ready`). Two plates that come close and do not meet
+  are reported (`checks["open_corners"]` and a warning).
 - **Drafted walls, tori, elbows** get mid faces on the offset surface; tangent walls and corner radii
   join without overlaps.
 - **Assemblies**: each body is a separate shell; `mid.report["contacts"]` lists where they touch (tie
@@ -97,6 +114,9 @@ What the midsurface does with real parts:
   had no partner; `mid.rerun(exclude_pairs=[(a, b)])` or `mid.rerun(pairs=edited_pairs)` extracts again.
 - **Take it elsewhere**: `mid.write_step("mid.step")` (faces named `t=3`, `t=6 off=1`, plus a
   `.thickness.csv`), `fem.write_shell_deck(mid, "mid.bdf", "steel", size=4)` (shell deck, no loads).
+- **Loads on a plate's end face** become loads on one shell edge: put a coupling on the solid end face
+  (`problem.distributing_coupling(...)`); on the shell it carries forces (translations only, said in
+  `conversion`). A moment there needs a rigid coupling.
 
 ```python
 mid = m.midsurface(connect="merge")
@@ -147,7 +167,11 @@ revisions can be chained (A → moved B → edited C) and scripts written at any
 `resize_holes` keeps counterbores and countersinks and only re-drills the bore; new bores that would
 run into each other or into a hole that stays are refused. A replayed or scripted `make_mesh_ready`
 never removes a feature the recorded run kept (a pin its patch no longer covers on the revision): it
-stops unless you allow lost features.
+stops unless you allow lost features. A recorded query operation
+(`fill_holes(m.features.holes(diameter="8.5 mm"))`) is compared with what it took when recorded:
+holes it no longer takes (resized, deleted) or new ones it now also takes raise a `RevisionWarning`
+(batch `warn`, script "check" lines). A pad (`imprint_pad`) moves with the part in replay and in a
+script alike.
 
 STEP files are translated once and cached as BREP (`$GUSSET_CACHE/step`), so re-running a script or
 a batch on the same file is fast; `GUSSET_STEP_CACHE=0` turns that off.
