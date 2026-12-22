@@ -1,0 +1,23 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+build/
+dist/
+.venv/
+# solver / run outputs
+*_out/
+g3_out/
+*.frd
+*.dat
+*.cvg
+*.sta
+*.op2
+*.OP2
+*.F06
+*.f06
+*.F04
+*.ANS
+*.NEU
+*.gus

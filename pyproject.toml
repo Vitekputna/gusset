@@ -1,0 +1,49 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "gusset"
+version = "0.1.0.dev0"
+description = "Code-first, solver-agnostic FEA/CFD pre- and postprocessor"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.11"
+authors = [{ name = "Vítězslav Putna" }]
+dependencies = [
+    "numpy>=1.26",
+    "scipy>=1.11",
+    "h5py>=3.9",
+    "pint>=0.23",
+    "build123d>=0.9,<0.15",  # provides OCP (cadquery-ocp / -novtk); 0.15 moved to nanocct, which has no OCP module
+    "cloudpickle>=2.2",  # batch recipes to isolated worker processes
+]
+
+[project.optional-dependencies]
+viz = ["pyvista>=0.43"]
+io = ["meshio>=5.3"]
+nastran = ["cpylog"]  # + pyNastran==1.4.1 installed with --no-deps (it pins numpy<2; gusset shims it)
+dev = ["pytest>=8", "ruff>=0.5", "pyvista>=0.43", "meshio>=5.3", "cpylog"]
+
+[project.entry-points."gusset.mesh_engines"]
+# Engines shipped with the core (none yet). gmsh lives in the GPL plugin package.
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+    "slow: long-running tests (performance budgets, big parts)",
+    "needs_gmsh: requires the gusset-gmsh plugin",
+    "needs_solver(*names): requires external solver binaries (default ccx); skipped when one is missing",
+]
+
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP"]
+ignore = ["E741"]

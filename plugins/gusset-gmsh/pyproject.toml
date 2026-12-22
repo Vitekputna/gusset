@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "gusset-gmsh"
+version = "0.1.0.dev0"
+description = "gmsh mesh engine plugin for gusset"
+license = "GPL-2.0-or-later"
+requires-python = ">=3.11"
+dependencies = ["gusset", "gmsh>=4.11"]
+
+[project.entry-points."gusset.mesh_engines"]
+gmsh = "gusset_gmsh.engine:GmshEngine"
+
+[tool.setuptools.packages.find]
+where = ["src"]

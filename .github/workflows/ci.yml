@@ -1,0 +1,70 @@
+name: ci
+on: [push, pull_request]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:  # OCCT line <- build123d release that pins it (one OCP build per environment)
+        include:
+          - { python: "3.11", occt: "7.8", build123d: "0.10.0" }
+          - { python: "3.13", occt: "8.0", build123d: "0.14.0" }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "${{ matrix.python }}" }
+      - name: System libraries for gmsh / VTK off-screen
+        run: sudo apt-get update && sudo apt-get install -y libglu1-mesa libxcursor1 libxinerama1 libxft2 libgl1 xvfb gfortran calculix-ccx
+      - name: Install
+        run: |
+          pip install "build123d==${{ matrix.build123d }}"   # OCCT ${{ matrix.occt }}
+          pip install -e ".[dev]"
+          pip install --no-deps -e plugins/gusset-gmsh && pip install gmsh
+          pip install --no-deps "pyNastran==1.4.1"   # pins numpy<2 in its metadata; gusset shims numpy 2
+      - name: MYSTRAN (open-source Nastran) for solver tests
+        run: |
+          git clone --depth 1 https://github.com/MYSTRANsolver/MYSTRAN.git /tmp/MYSTRAN
+          cmake -S /tmp/MYSTRAN -B /tmp/MYSTRAN/build -DCMAKE_BUILD_TYPE=Release && cmake --build /tmp/MYSTRAN/build -j2
+          sudo ln -s /tmp/MYSTRAN/Binaries/mystran /usr/local/bin/mystran
+      - name: Environment (one OCP build, the OCCT line of this job)
+        run: >-
+          python -c "import gusset, json; gusset.environment.check(strict=True);
+          i = gusset.environment.info(); print(json.dumps(i, indent=1));
+          assert i['occt'].startswith('${{ matrix.occt }}'), i['occt']"
+      - name: Lint
+        run: ruff check src plugins tests examples
+      - name: Reference-model cache
+        uses: actions/cache@v4
+        with:  # (a flow mapping cannot hold ${{ }}: this line was invalid YAML before)
+          path: ~/.cache/gusset
+          key: refmodels-${{ hashFiles('src/gusset/testing/refmodels.py') }}
+      - name: Tests
+        run: xvfb-run -a pytest -q -m "not slow"
+  readme-install:  # what a new user gets: no pins but the project's own (build123d 0.15 broke it unseen)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.13" }
+      - run: sudo apt-get update && sudo apt-get install -y libglu1-mesa libxcursor1 libxinerama1 libxft2 libgl1
+      - run: pip install -e ".[dev]" && pip install --no-deps -e plugins/gusset-gmsh && pip install gmsh
+      - run: >-
+          python -W error::UserWarning -c "import gusset as gs, build123d as b; m = gs.Model('x');
+          m.import_cad(b.Box(10, 10, 10)); print(m.mesh_geometry(3, order=2)); print(gs.environment.info())"
+  core-without-gmsh:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: pip install -e ".[dev]" && pytest -q   # proves the MIT core works without the GPL plugin
+  perf:
+    runs-on: ubuntu-latest
+    if: github.event_name == 'push'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.13" }
+      - run: sudo apt-get update && sudo apt-get install -y libglu1-mesa libxcursor1 libxinerama1 libxft2 libgl1
+      - run: pip install -e ".[dev]" && pip install --no-deps -e plugins/gusset-gmsh && pip install gmsh
+      - run: pytest -q -m slow --durations=20
